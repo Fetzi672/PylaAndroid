@@ -61,7 +61,7 @@ private val allSettings = listOf(
     )),
     SettingDef("Bot Behavior", PylaColors.Purple, "bot_config", listOf(
         SettingItem("movement_only", "Movement only", "Follows the playstyle's movement; no attack, super, gadget or hypercharge", SettingType.Bool),
-        SettingItem("scan_area", "Scan area around brawler", "The model only looks at an ellipse around your brawler instead of the whole screen", SettingType.Bool),
+        SettingItem("scan_area", "Scan area around brawler", "The model only sees an ellipse around the screen centre; everything outside is hidden", SettingType.Bool),
         SettingItem("scan_area_width_percent", "Scan area width", "20 - 100 % of the screen width", SettingType.Int),
         SettingItem("scan_area_height_percent", "Scan area height", "20 - 100 % of the screen height", SettingType.Int),
         SettingItem("minimum_movement_delay", "Min movement delay", "seconds", SettingType.Double),

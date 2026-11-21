@@ -803,29 +803,47 @@ class Play(
     fun getMainData(frame: Mat): MutableMap<String, MutableList<FloatArray>> =
         detectMainInfo.detectObjects(frame, confThresh = entityDetectionConfidence) as MutableMap<String, MutableList<FloatArray>>
 
-    private val scanAreaTracker = ScanAreaTracker()
     private fun scanAreaSetting(): ScanAreaSetting = ScanAreaSetting.of(
         PylaUtils.configBool(botConfig().opt(ScanAreaSetting.KEY_ENABLED), false),
         botConfig().getInt(ScanAreaSetting.KEY_WIDTH, ScanAreaSetting.DEFAULT_WIDTH),
         botConfig().getInt(ScanAreaSetting.KEY_HEIGHT, ScanAreaSetting.DEFAULT_HEIGHT),
     )
 
+    // Scan-area scratch, owned by the gameplay loop: the mask is rebuilt only when the ellipse or
+    // the frame size changes, the masked frame is reused between frames.
+    private var scanMask: Mat? = null
+    private var scanMasked: Mat? = null
+    private var scanMaskKey: String = ""
+
     /**
-     * Entity detections in frame coordinates. With the scan area enabled the model only gets the
-     * rectangle around the brawler chosen by [scanAreaTracker]; otherwise the whole frame as before.
+     * Entity detections in frame coordinates. With the scan area enabled the model gets the frame
+     * with everything outside the ellipse painted neutral grey; otherwise the frame as before.
      */
     private fun scanEntities(frame: Mat): MutableMap<String, MutableList<FloatArray>> {
-        val rect = scanAreaTracker.next(frame.cols(), frame.rows(), scanAreaSetting())
-        if (rect == null) {
-            val data = getMainData(frame)
-            scanAreaTracker.observe(data["player"]?.firstOrNull(), scannedArea = false)
-            return data
+        val ellipse = ScanArea.ellipse(frame.cols(), frame.rows(), scanAreaSetting()) ?: return getMainData(frame)
+        val key = "${frame.cols()}x${frame.rows()}/${frame.type()}/$ellipse"
+        if (key != scanMaskKey || scanMask == null || scanMasked == null) {
+            releaseScanArea()
+            val mask = Mat.zeros(frame.rows(), frame.cols(), org.opencv.core.CvType.CV_8UC1)
+            Imgproc.ellipse(
+                mask, org.opencv.core.Point(ellipse.centerX.toDouble(), ellipse.centerY.toDouble()),
+                org.opencv.core.Size(ellipse.radiusX.toDouble(), ellipse.radiusY.toDouble()),
+                0.0, 0.0, 360.0, org.opencv.core.Scalar(255.0), -1,
+            )
+            scanMask = mask
+            scanMasked = Mat(frame.rows(), frame.cols(), frame.type())
+            scanMaskKey = key
         }
-        val crop = Mat(frame, Rect(rect.x, rect.y, rect.width, rect.height))
-        val data = try { ScanArea.toFrame(getMainData(crop), rect) } finally { crop.release() }
-        scanAreaTracker.observe(data["player"]?.firstOrNull(), scannedArea = true)
-        DiagnosticLog.sample("detection.scan_area", "x=${rect.x} y=${rect.y} w=${rect.width} h=${rect.height}")
-        return data
+        val masked = scanMasked!!
+        masked.setTo(org.opencv.core.Scalar.all(ScanArea.HIDDEN_GREY))
+        frame.copyTo(masked, scanMask!!)
+        DiagnosticLog.sample("detection.scan_area", "rx=${ellipse.radiusX} ry=${ellipse.radiusY}")
+        return ScanArea.keepCentralPlayer(getMainData(masked), ellipse)
+    }
+
+    private fun releaseScanArea() {
+        scanMask?.release(); scanMasked?.release()
+        scanMask = null; scanMasked = null; scanMaskKey = ""
     }
 
     fun validateGameData(data: MutableMap<String, MutableList<FloatArray>>?): MutableMap<String, MutableList<FloatArray>>? {
@@ -2015,6 +2033,7 @@ class Play(
         // Terminal: no attack input may ever be produced after close, and anything held comes up.
         revokeCombat()
         frame = null
+        releaseScanArea()
         detectMainInfo.close()
         detectTileDetector?.close()
         detectCenteredTileDetector?.close()

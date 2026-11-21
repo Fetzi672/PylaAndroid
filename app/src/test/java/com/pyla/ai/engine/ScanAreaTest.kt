@@ -2,94 +2,75 @@ package com.pyla.ai.engine
 
 import java.io.File
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Scan-area geometry and fallback rule. Pure JVM plus source wiring; not on-device evidence. */
+/** Scan-area geometry and player selection. Pure JVM plus source wiring; not on-device evidence. */
 class ScanAreaTest {
     private val on = ScanAreaSetting.of(true, 44, 73)
     private fun box(cx: Float, cy: Float, half: Float = 10f) = floatArrayOf(cx - half, cy - half, cx + half, cy + half)
     private fun source(path: String): String = listOf(File("src/main/$path"), File("app/src/main/$path"))
         .first { it.isFile }.readText()
 
-    @Test fun defaultAreaIsCentredOnTheGivenPoint() {
-        assertEquals(ScanRect(437, 97, 686, 526), ScanArea.rect(1560, 720, on, 780.0, 360.0))
+    @Test fun defaultEllipseSitsAtTheFrameCentre() {
+        assertEquals(ScanEllipse(780, 360, 343, 263), ScanArea.ellipse(1560, 720, on))
+        assertEquals(ScanEllipse(640, 360, 282, 263), ScanArea.ellipse(1280, 720, on))
     }
 
-    @Test fun areaIsClampedToTheFrameAtAMapBorder() {
-        assertEquals(ScanRect(0, 0, 686, 526), ScanArea.rect(1560, 720, on, 40.0, 30.0))
-        assertEquals(ScanRect(874, 194, 686, 526), ScanArea.rect(1560, 720, on, 1550.0, 700.0))
-    }
-
-    @Test fun disabledFullSizeOrInvalidInputMeansWholeFrame() {
-        assertNull(ScanArea.rect(1560, 720, ScanAreaSetting.OFF, 780.0, 360.0))
-        assertNull(ScanArea.rect(1560, 720, ScanAreaSetting.of(true, 100, 100), 780.0, 360.0))
-        assertNull(ScanArea.rect(1560, 720, on, Double.NaN, 360.0))
-        assertNull(ScanArea.rect(0, 720, on, 0.0, 0.0))
+    @Test fun disabledFullSizeOrTinyFrameMeansWholeFrame() {
+        assertNull(ScanArea.ellipse(1560, 720, ScanAreaSetting.OFF))
+        assertNull(ScanArea.ellipse(1560, 720, ScanAreaSetting.of(true, 100, 100)))
+        assertNull(ScanArea.ellipse(2, 720, on))
+        assertEquals("one full axis still hides the other", ScanEllipse(780, 360, 780, 263),
+            ScanArea.ellipse(1560, 720, ScanAreaSetting.of(true, 100, 73)))
     }
 
     @Test fun settingsAreClampedToAUsableRange() {
         assertEquals(ScanAreaSetting(true, 20, 100), ScanAreaSetting.of(true, 3, 250))
     }
 
-    @Test fun cropDetectionsBecomeFrameCoordinatesAndCornersOutsideTheEllipseAreDropped() {
-        val rect = ScanRect(437, 97, 686, 526)
-        val found = mapOf(
-            "enemy" to listOf(box(343f, 263f), box(15f, 15f)),      // centre of the crop, crop corner
-            "teammate" to listOf(box(670f, 510f)),                  // opposite corner
-            "player" to listOf(box(12f, 12f)),                      // own brawler is never dropped
+    @Test fun distanceIsMeasuredFromTheBoxCentreInRadii() {
+        val ellipse = ScanEllipse(200, 150, 100, 50)
+        assertEquals(0.0, ScanArea.distance(ellipse, box(200f, 150f)), 1e-9)
+        assertEquals(1.0, ScanArea.distance(ellipse, box(300f, 150f)), 1e-9)
+        assertTrue(ScanArea.distance(ellipse, box(290f, 190f)) > 1.0)
+        assertTrue(ScanArea.distance(ellipse, floatArrayOf(1f, 2f)).isInfinite())
+    }
+
+    @Test fun severalPlayersCollapseToTheOneAtTheCentre() {
+        val ellipse = ScanArea.ellipse(1280, 720, on)!!
+        val own = box(645f, 335f)
+        val enemy = box(900f, 400f)
+        val found = hashMapOf(
+            "player" to mutableListOf(box(283f, 339f), own, box(300f, 185f)),   // green overlay labels
+            "enemy" to mutableListOf(enemy),
         )
-        val out = ScanArea.toFrame(found, rect)
-        assertEquals(1, out.getValue("enemy").size)
-        assertEquals(listOf(770f, 350f, 790f, 370f), out.getValue("enemy")[0].toList())
-        assertTrue(out.getValue("teammate").isEmpty())
-        assertEquals(listOf(439f, 99f, 459f, 119f), out.getValue("player")[0].toList())
-        assertEquals("input boxes stay untouched", 333f, found.getValue("enemy")[0][0])
+        val out = ScanArea.keepCentralPlayer(found, ellipse)
+        assertEquals(1, out.getValue("player").size)
+        assertSame(own, out.getValue("player")[0])
+        assertSame("other classes are untouched", enemy, out.getValue("enemy")[0])
     }
 
-    @Test fun ellipseTestUsesTheBoxCentre() {
-        val rect = ScanRect(100, 100, 200, 100)
-        assertTrue(ScanArea.contains(rect, box(200f, 150f)))
-        assertTrue(ScanArea.contains(rect, box(299f, 150f)))
-        assertFalse(ScanArea.contains(rect, box(290f, 190f)))
-        assertFalse(ScanArea.contains(rect, floatArrayOf(1f, 2f)))
+    @Test fun oneOrNoPlayerIsReturnedUnchanged() {
+        val ellipse = ScanArea.ellipse(1280, 720, on)!!
+        val single = hashMapOf("player" to mutableListOf(box(100f, 100f)))
+        assertSame(single.getValue("player"), ScanArea.keepCentralPlayer(single, ellipse).getValue("player"))
+        val none = hashMapOf("enemy" to mutableListOf(box(1f, 1f)))
+        assertSame(none, ScanArea.keepCentralPlayer(none, ellipse))
     }
 
-    @Test fun areaFollowsThePlayerAndFallsBackToOneWholeFrameAfterThreeMisses() {
-        val tracker = ScanAreaTracker()
-        assertEquals(ScanRect(437, 97, 686, 526), tracker.next(1560, 720, on))
-        tracker.observe(box(1500f, 100f), scannedArea = true)
-        assertEquals("re-centred on the player, clamped at the border", ScanRect(874, 0, 686, 526), tracker.next(1560, 720, on))
-        repeat(3) { tracker.observe(null, scannedArea = true) }
-        assertNull("three misses: scan the whole frame once", tracker.next(1560, 720, on))
-        tracker.observe(null, scannedArea = false)
-        assertEquals("nothing found anywhere: back to the screen centre", ScanRect(437, 97, 686, 526), tracker.next(1560, 720, on))
-    }
-
-    @Test fun wholeFrameHitRecentresTheArea() {
-        val tracker = ScanAreaTracker()
-        tracker.next(1560, 720, on)
-        repeat(3) { tracker.observe(null, scannedArea = true) }
-        assertNull(tracker.next(1560, 720, on))
-        tracker.observe(box(200f, 600f), scannedArea = false)
-        assertEquals(ScanRect(0, 194, 686, 526), tracker.next(1560, 720, on))
-    }
-
-    @Test fun switchingOffOrANewFrameSizeForgetsTheOldPosition() {
-        val tracker = ScanAreaTracker()
-        tracker.next(1560, 720, on); tracker.observe(box(1500f, 100f), scannedArea = true)
-        assertNull(tracker.next(1560, 720, ScanAreaSetting.OFF))
-        assertEquals(ScanRect(437, 97, 686, 526), tracker.next(1560, 720, on))
-        tracker.observe(box(1500f, 100f), scannedArea = true)
-        assertEquals(ScanRect(359, 97, 563, 526), tracker.next(1280, 720, on))
-    }
-
-    @Test fun gameplayLoopScansThroughTheAreaAndTheSettingsExist() {
+    @Test fun gameplayLoopHidesTheOutsideAndTheSettingsExist() {
         val play = source("java/com/pyla/ai/engine/Play.kt")
         assertTrue(play.contains("var data: MutableMap<String, MutableList<FloatArray>> = scanEntities(frame)"))
-        assertTrue(play.contains("ScanArea.toFrame(getMainData(crop), rect)"))
+        val start = play.indexOf("private fun scanEntities(")
+        val body = play.substring(start, play.indexOf("private fun releaseScanArea(", start))
+        assertTrue("off or full size keeps the untouched frame", body.contains("?: return getMainData(frame)"))
+        assertTrue(body.contains("masked.setTo(org.opencv.core.Scalar.all(ScanArea.HIDDEN_GREY))"))
+        assertTrue(body.contains("frame.copyTo(masked, scanMask!!)"))
+        assertTrue(body.contains("ScanArea.keepCentralPlayer(getMainData(masked), ellipse)"))
+        assertTrue("scratch is released with the engine", play.contains("releaseScanArea()\n        detectMainInfo.close()"))
         val ui = source("java/com/pyla/ai/ui/SettingsScreen.kt")
         for (key in listOf(ScanAreaSetting.KEY_ENABLED, ScanAreaSetting.KEY_WIDTH, ScanAreaSetting.KEY_HEIGHT)) {
             assertTrue(key, ui.contains("SettingItem(\"$key\""))
