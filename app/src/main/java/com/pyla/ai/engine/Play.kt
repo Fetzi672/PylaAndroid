@@ -233,6 +233,11 @@ class Play(
 
     private val wallDetectionConfidence: Float get() = botConfig().getDouble("wall_detection_confidence", 0.5).toFloat()
     private val entityDetectionConfidence: Float get() = botConfig().getDouble("entity_detection_confidence", 0.65).toFloat()
+    /**
+     * Refreshed from the config on every gameplay frame, so the switch takes effect without
+     * restarting the bot; the decision path reads only this field and never touches the config.
+     */
+    @Volatile private var movementOnlyActive: Boolean = false
     private val secondsToHoldAttackAfterReachingMax: Double get() = botConfig().getDouble("seconds_to_hold_attack_after_reaching_max", 1.5)
 
     private val fixMovementKeys = FixMovementState(
@@ -954,6 +959,7 @@ class Play(
         currentBrawler = brawler
         val baseHold = brawlersInfo[brawler]?.holdAttack ?: 0.0
         val extraHold = secondsToHoldAttackAfterReachingMax
+        movementOnlyActive = PylaUtils.configBool(botConfig().opt(MovementOnlyMode.CONFIG_KEY), false)
         val configuredHold = if (baseHold.isFinite() && baseHold > 0.0 && extraHold.isFinite())
             baseHold + maxOf(0.0, extraHold) else 3.0
         observedHoldLimitSeconds = if (configuredHold.isFinite() && configuredHold > 0.0)
@@ -1485,11 +1491,17 @@ class Play(
     }
 
     private fun applyPlaystyleDecision(decision: PlaystyleOutcome.Decided, generation: Long, issuingThread: Thread) {
-        val intents = decision.intents.toMutableList()
+        // Movement-only mode drops every attack/ability request of the strategy before dispatch;
+        // its movement below is applied unchanged and a charge that is still down is released.
+        val movementOnly = movementOnlyActive
+        val intents = MovementOnlyMode.intents(decision.intents, movementOnly).toMutableList()
+        if (movementOnly && decision.intents.isNotEmpty())
+            DiagnosticLog.sample("playstyle.movement_only", "dropped=${decision.intents.size}")
         // Shipped charge scripts request DOWN once, then communicate their waiting phase through
         // the same persistent timestamp. Only renew an existing same-module bounded lease; never
         // infer a new DOWN, continue after a failed tick, or inherit another script's charge.
-        if (intents.none { it is PlaystyleIntent.Tap || it is PlaystyleIntent.Hold || it is PlaystyleIntent.Release } &&
+        if (!movementOnly &&
+            intents.none { it is PlaystyleIntent.Tap || it is PlaystyleIntent.Hold || it is PlaystyleIntent.Release } &&
             canContinueScriptHold(decision.persistence)) intents.add(PlaystyleIntent.Hold)
         val attackRequested = intents.any { it is PlaystyleIntent.Tap || it is PlaystyleIntent.Hold || it is PlaystyleIntent.Release }
         // Per-decision finite tokens: advancing on EVERY accepted decision guarantees an older

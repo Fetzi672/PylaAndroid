@@ -60,6 +60,7 @@ private val allSettings = listOf(
         SettingItem("brawl_stars_package", "Brawl Stars package", "", SettingType.String),
     )),
     SettingDef("Bot Behavior", PylaColors.Purple, "bot_config", listOf(
+        SettingItem("movement_only", "Movement only", "Follows the playstyle's movement; no attack, super, gadget or hypercharge", SettingType.Bool),
         SettingItem("minimum_movement_delay", "Min movement delay", "seconds", SettingType.Double),
         SettingItem("unstuck_movement_delay", "Unstuck movement delay", "seconds", SettingType.Double),
         SettingItem("unstuck_movement_hold_time", "Unstuck movement hold", "seconds", SettingType.Double),

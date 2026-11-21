@@ -26,6 +26,7 @@ object AssetBundler {
             // single managed brawler catalog is reconciled with the bytes in this APK.
             syncBrawlerCatalog(context, rootDir)
             syncTerrainModel(context, rootDir)
+            ensureNewConfigKeys(rootDir)
             return rootDir
         }
         Log.i(TAG, "First-run extraction of bundled Pyla assets -> ${rootDir.absolutePath}")
@@ -44,6 +45,11 @@ object AssetBundler {
         syncBrawlerCatalog(context, rootDir)
         syncTerrainModel(context, rootDir)
         return rootDir
+    }
+
+    /** Settings added after a user's config was extracted; existing values are never changed. */
+    private fun ensureNewConfigKeys(rootDir: File) {
+        ConfigKeyDefaults.ensure(File(rootDir, "cfg/bot_config.toml"), "movement_only", "false")
     }
 
     private fun syncTerrainModel(context: Context, rootDir: File) {

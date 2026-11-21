@@ -31,6 +31,18 @@ internal sealed interface PlaystyleIntent {
     data class Ability(val key: String) : PlaystyleIntent
 }
 
+/**
+ * Movement-only mode (`movement_only` in `cfg/bot_config.toml`): the selected strategy keeps
+ * steering, but none of its attack or ability requests is dispatched. Pure, so the rule that a
+ * request list becomes empty is testable without Android.
+ */
+internal object MovementOnlyMode {
+    const val CONFIG_KEY = "movement_only"
+
+    fun intents(requested: List<PlaystyleIntent>, movementOnly: Boolean): List<PlaystyleIntent> =
+        if (movementOnly) emptyList() else requested
+}
+
 /** Fixed rejection reasons. Never derived from script text, so they are safe to log. */
 internal object PlaystyleRejection {
     const val ATTACK_ARGUMENT_UNSUPPORTED = "ATTACK_ARGUMENT_UNSUPPORTED"

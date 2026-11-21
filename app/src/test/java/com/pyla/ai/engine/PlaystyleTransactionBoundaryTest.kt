@@ -97,6 +97,29 @@ class PlaystyleTransactionBoundaryTest {
         assertEquals(before + 1, r.get("attackDemandToken")); assertFalse(old()); assertTrue(r.guard(true)())
     }
 
+    @Test fun movementOnlyNeverStartsAHoldAndStillRevokesAnOlderQueuedTap() {
+        val r = Rig(); r.apply(PlaystyleIntent.Tap)
+        val queued = r.guard(true); assertTrue(queued())
+        r.set("movementOnlyActive", true)
+        r.apply(PlaystyleIntent.Hold, PlaystyleIntent.Ability("super"))
+        assertEquals("no charge may start in movement-only mode", false, r.get("holdIntentLive"))
+        assertFalse("a tap queued before the switch must not fire afterwards", queued())
+    }
+
+    @Test fun movementOnlyReleasesAChargeThatWasAlreadyDown() {
+        val r = Rig()
+        r.set("pylaScript", com.pyla.ai.pyla.PylaScript.parseContent("charge-contract.pyla", "movement=(0,0)\n"))
+        r.set("currentBrawler", "hank")
+        r.persisted.map["time_since_holding_attack"] = System.currentTimeMillis() / 1000.0
+        r.apply(PlaystyleIntent.Hold)
+        val token = r.get("holdIntentToken"); assertEquals(true, r.get("holdIntentLive"))
+        r.set("movementOnlyActive", true)
+        r.apply() // the waiting tick that would normally renew the same-script charge
+        assertEquals(false, r.get("holdIntentLive")); assertNotEquals(token, r.get("holdIntentToken"))
+        r.apply(PlaystyleIntent.Hold)
+        assertEquals("a repeated hold request stays blocked", false, r.get("holdIntentLive"))
+    }
+
     @Test fun everyAcceptedDecisionRotatesFiniteAbilityEpoch() {
         val r = Rig(); r.apply(PlaystyleIntent.Ability("super"))
         val before = r.get("abilityDemandToken") as Long
