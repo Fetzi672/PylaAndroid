@@ -49,7 +49,11 @@ object AssetBundler {
 
     /** Settings added after a user's config was extracted; existing values are never changed. */
     private fun ensureNewConfigKeys(rootDir: File) {
-        ConfigKeyDefaults.ensure(File(rootDir, "cfg/bot_config.toml"), "movement_only", "false")
+        val botConfig = File(rootDir, "cfg/bot_config.toml")
+        ConfigKeyDefaults.ensure(botConfig, "movement_only", "false")
+        ConfigKeyDefaults.ensure(botConfig, "scan_area", "false")
+        ConfigKeyDefaults.ensure(botConfig, "scan_area_width_percent", "44")
+        ConfigKeyDefaults.ensure(botConfig, "scan_area_height_percent", "73")
     }
 
     private fun syncTerrainModel(context: Context, rootDir: File) {

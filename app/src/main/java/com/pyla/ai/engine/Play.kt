@@ -803,6 +803,31 @@ class Play(
     fun getMainData(frame: Mat): MutableMap<String, MutableList<FloatArray>> =
         detectMainInfo.detectObjects(frame, confThresh = entityDetectionConfidence) as MutableMap<String, MutableList<FloatArray>>
 
+    private val scanAreaTracker = ScanAreaTracker()
+    private fun scanAreaSetting(): ScanAreaSetting = ScanAreaSetting.of(
+        PylaUtils.configBool(botConfig().opt(ScanAreaSetting.KEY_ENABLED), false),
+        botConfig().getInt(ScanAreaSetting.KEY_WIDTH, ScanAreaSetting.DEFAULT_WIDTH),
+        botConfig().getInt(ScanAreaSetting.KEY_HEIGHT, ScanAreaSetting.DEFAULT_HEIGHT),
+    )
+
+    /**
+     * Entity detections in frame coordinates. With the scan area enabled the model only gets the
+     * rectangle around the brawler chosen by [scanAreaTracker]; otherwise the whole frame as before.
+     */
+    private fun scanEntities(frame: Mat): MutableMap<String, MutableList<FloatArray>> {
+        val rect = scanAreaTracker.next(frame.cols(), frame.rows(), scanAreaSetting())
+        if (rect == null) {
+            val data = getMainData(frame)
+            scanAreaTracker.observe(data["player"]?.firstOrNull(), scannedArea = false)
+            return data
+        }
+        val crop = Mat(frame, Rect(rect.x, rect.y, rect.width, rect.height))
+        val data = try { ScanArea.toFrame(getMainData(crop), rect) } finally { crop.release() }
+        scanAreaTracker.observe(data["player"]?.firstOrNull(), scannedArea = true)
+        DiagnosticLog.sample("detection.scan_area", "x=${rect.x} y=${rect.y} w=${rect.width} h=${rect.height}")
+        return data
+    }
+
     fun validateGameData(data: MutableMap<String, MutableList<FloatArray>>?): MutableMap<String, MutableList<FloatArray>>? {
         if (data == null) return null
         if (!data.containsKey("player")) return null
@@ -859,7 +884,7 @@ class Play(
         this.frame = frame
         val currentTime = nowSec()
         val detectStarted = monotonicNowMs()
-        var data: MutableMap<String, MutableList<FloatArray>> = getMainData(frame)
+        var data: MutableMap<String, MutableList<FloatArray>> = scanEntities(frame)
         val detectMs = monotonicNowMs() - detectStarted
         DiagnosticLog.sample("gameplay.pipeline", "detect_ms=$detectMs")
 
