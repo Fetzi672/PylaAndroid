@@ -1,0 +1,14 @@
+PylaAndroid
+Copyright (c) 2026 Fetzi672
+
+This product is based on PylaAI by AngelFire and iyordanov
+(https://github.com/PylaAI/PylaAI), licensed under the Creative Commons
+Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0):
+https://creativecommons.org/licenses/by-nc/4.0/
+
+PylaAI-derived material in this repository includes the detection models and
+playstyles under app/src/main/assets/pyla/ and the Kotlin ports of PylaAI
+logic. Changes were made: the logic was rewritten in Kotlin for Android, and
+models and playstyles were adapted for on-device use.
+
+This material is unofficial and is not endorsed by Supercell.
