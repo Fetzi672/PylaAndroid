@@ -89,9 +89,11 @@ class PipelineTimingAccumulator(
 
     fun record(stage: PipelineTimingTelemetry.Stage, valueMs: Long) {
         if (valueMs < 0L) return
-        val now = nowOrNull()
         var lines: List<Emission>? = null
         synchronized(lock) {
+            // Read the window clock in insertion order. A preempted producer otherwise
+            // appears to roll time back and can flush the next window prematurely.
+            val now = nowOrNull()
             addSample(stage, valueMs)
             if (now != null) lines = advanceLocked(now)
         }
@@ -127,9 +129,9 @@ class PipelineTimingAccumulator(
 
     /** Gap between observed accepted requests (not a physical hold). First request opens the interval. */
     fun movementRequest() {
-        val now = nowOrNull() ?: return
         var lines: List<Emission>? = null
         synchronized(lock) {
+            val now = nowOrNull() ?: return
             val last = lastRequestMs
             lastRequestMs = now
             if (last != null && last <= now) {
@@ -167,9 +169,7 @@ class PipelineTimingAccumulator(
 
     /** Force a partial window out (e.g. shutdown). No-op when nothing is pending. */
     fun flush() {
-        val now = nowOrNull() ?: return
-        var lines: List<Emission>? = null
-        synchronized(lock) { lines = flushLocked(now) }
+        val lines = synchronized(lock) { flushLocked(nowOrNull() ?: return) }
         lines?.let(::emitAll)
     }
 

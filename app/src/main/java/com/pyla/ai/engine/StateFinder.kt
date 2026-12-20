@@ -3,8 +3,10 @@ package com.pyla.ai.engine
 import android.util.Log
 import com.pyla.ai.config.PylaConfig
 import com.pyla.ai.config.TomlLite
+import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Rect
+import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
@@ -72,6 +74,40 @@ object StateFinder {
 
     private val templateCache = HashMap<String, Mat>()
     private val templateMissingLogged = HashSet<String>()
+
+    /**
+     * Exact-crop memo for [isTemplateInRegion]. A hit requires identical crop bytes, crop geometry,
+     * template path and capture size, so it returns the same score the real `matchTemplate` run
+     * produced for those exact pixels. Static lobby/menu regions are therefore classified once
+     * instead of re-running every probe on each repeated frame; any changed pixel is a miss.
+     */
+    private val probeCache = TemplateProbeCache()
+    private val probeScratch = ThreadLocal<LinkedHashMap<Int, ByteArray>>()
+
+    private class CropBytes(val bytes: ByteArray, val length: Int)
+
+    private fun readCropBytes(crop: Mat): CropBytes? {
+        if (crop.dims() != 2 || crop.depth() != CvType.CV_8U) return null
+        val channels = crop.channels()
+        val w = crop.cols(); val h = crop.rows()
+        if (w <= 0 || h <= 0 || channels <= 0) return null
+        val total = w.toLong() * h.toLong() * channels.toLong()
+        if (total <= 0L || total > Int.MAX_VALUE) return null
+        val length = total.toInt()
+        return try {
+            // Bound scratch to 16 small regions per classifier thread; skip dynamic large crops.
+            if (length > 96 * 1024) return null
+            val buffers = probeScratch.get() ?: LinkedHashMap<Int, ByteArray>().also { probeScratch.set(it) }
+            val bytes = buffers.getOrPut(length) {
+                if (buffers.size >= 16) buffers.remove(buffers.keys.first())
+                ByteArray(length)
+            }
+            if (crop.get(0, 0, bytes) != length) return null
+            CropBytes(bytes, length)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     @Synchronized
     private fun loadTemplate(path: String, w: Int, h: Int, relativeScale: Double = 1.0): Mat {
@@ -161,21 +197,39 @@ object StateFinder {
         }
         var score = Double.NEGATIVE_INFINITY
         var usable = false
-        for (relativeScale in scales) {
-            val template = loadTemplate(templatePath, curW, curH, relativeScale)
-            if (template.empty()) break
-            if (crop.cols() < template.cols() || crop.rows() < template.rows()) continue
-            val result = Mat()
-            Imgproc.matchTemplate(crop, template, result, Imgproc.TM_CCOEFF_NORMED)
-            val candidate = org.opencv.core.Core.minMaxLoc(result).maxVal
-            result.release()
-            usable = true
-            if (candidate > score) score = candidate
-            // Unrelated screens stay below 0.5 at the nominal scale; only a near miss is worth
-            // the extra scales. This keeps the per-frame cost on match frames unchanged.
-            if (score > LEGACY_SCALE_SATISFIED || score < LEGACY_SCALE_WORTH_RETRY) break
+        val cropBytes = readCropBytes(crop)
+        val cacheKey = cropBytes?.let {
+            "$templatePath|$curW|$curH|${crop.cols()}x${crop.rows()}x${crop.channels()}|${crop.type()}"
         }
-        crop.release()
+        try {
+            val cached = if (cacheKey != null && cropBytes != null)
+                probeCache.get(cacheKey, cropBytes.bytes, cropBytes.length) else null
+            if (cached != null) {
+                score = cached.score
+                usable = cached.usable
+            } else {
+                for (relativeScale in scales) {
+                    val template = loadTemplate(templatePath, curW, curH, relativeScale)
+                    if (template.empty()) break
+                    if (crop.cols() < template.cols() || crop.rows() < template.rows()) continue
+                    val result = Mat()
+                    Imgproc.matchTemplate(crop, template, result, Imgproc.TM_CCOEFF_NORMED)
+                    val candidate = org.opencv.core.Core.minMaxLoc(result).maxVal
+                    result.release()
+                    usable = true
+                    if (candidate > score) score = candidate
+                    // Unrelated screens stay below 0.5 at the nominal scale; only a near miss is worth
+                    // the extra scales. This keeps the per-frame cost on match frames unchanged.
+                    if (score > LEGACY_SCALE_SATISFIED || score < LEGACY_SCALE_WORTH_RETRY) break
+                }
+                if (cacheKey != null && cropBytes != null) {
+                    probeCache.put(cacheKey, cropBytes.bytes, cropBytes.length,
+                        TemplateProbeCache.Score(score, usable))
+                }
+            }
+        } finally {
+            crop.release()
+        }
         if (!usable) return false
         val passed = score > threshold
         if (!passed && score > 0.4 && File(templatePath).name in DEBUG_NEAR_MISS_FILES) {
@@ -209,6 +263,10 @@ object StateFinder {
     private fun inShop(image: Mat) = isTemplateInRegion(image, File(statesPath, "powerpoint.png").absolutePath, regions.getIntArray("template_matching.powerpoint"))
     private fun inBrawlerSelection(image: Mat) = isTemplateInRegion(image, File(statesPath, "brawler_menu_heart.png").absolutePath, regions.getIntArray("template_matching.brawler_menu_heart"))
     private fun inOfferPopup(image: Mat) = isTemplateInRegion(image, File(statesPath, "close_popup.png").absolutePath, regions.getIntArray("template_matching.close_popup"))
+    // Dedicated recheck only after the full classifier reported lobby. Never an unknown fallback.
+    internal fun lobbyControlsVisible(image: Mat): Boolean = inLobby(image) &&
+        !inOfferPopup(image) && !inShop(image) && hasGameplayHudControl(image) == false
+
     private fun inLobby(image: Mat) = isTemplateInRegion(image, File(statesPath, "lobby_menu.png").absolutePath, regions.getIntArray("template_matching.lobby_menu"))
     private fun inTrophyReward(image: Mat) = isTemplateInRegion(image, File(statesPath, "trophies_screen.png").absolutePath, regions.getIntArray("template_matching.trophies_screen"))
     private fun inBrawlPass(image: Mat) = isTemplateInRegion(image, File(statesPath, "brawl_pass_house.png").absolutePath, regions.getIntArray("template_matching.brawl_pass_house"))
@@ -219,6 +277,98 @@ object StateFinder {
         if (!isTemplateInRegion(image, File(statesPath, "nano_noodles.png").absolutePath, regions.getIntArray("template_matching.nano_noodles"))) return false
         return hasCanisterRow(image)
     }
+
+    private fun rewardRegion(key: String, fallback: IntArray): List<Int> {
+        val configured = regions.getIntArray("template_matching.$key")
+        return if (configured.size >= 4) configured.toList() else fallback.toList()
+    }
+
+    /** Brawlidays present: the star on the daily-wins room's Christmas tree. */
+    private fun inPresent(image: Mat): Boolean = isTemplateInRegion(
+        image, File(statesPath, "present_tree_star.png").absolutePath,
+        rewardRegion("present_tree_star", intArrayOf(380, 0, 380, 300)),
+    )
+
+    private fun inDailyWins(image: Mat): Boolean = isTemplateInRegion(
+        image, File(statesPath, "daily_wins.png").absolutePath,
+        rewardRegion("daily_wins", intArrayOf(0, 0, 360, 110)),
+    )
+
+    // Buffie (Bling claw machine) colour evidence from the pinned PC classifier. The machine look
+    // changes with the brawler trio, so these shared cues decide the scene before templates backup it.
+    private val buffieSkyBoxes = arrayOf(
+        intArrayOf(0, 0, 420, 330),
+        intArrayOf(1500, 40, 1880, 330),
+    )
+    private val buffieMiddleBox = intArrayOf(700, 180, 1250, 560)
+    private val buffieBottomBox = intArrayOf(0, 700, 1920, 1080)
+    private val buffieSkyHsvLow = Scalar(90.0, 30.0, 205.0)
+    private val buffieSkyHsvHigh = Scalar(110.0, 160.0, 255.0)
+    private val buffieYellowHsvLow = Scalar(18.0, 120.0, 170.0)
+    private val buffieYellowHsvHigh = Scalar(34.0, 255.0, 255.0)
+    private const val BUFFIE_SKY_MIN = 0.8
+    private const val CAPSULE_YELLOW_MIN = 0.25
+    private const val CLAW_BALLS_MIN = 0.15
+    private const val CLAW_MIDDLE_MAX = 0.1
+
+    /** Share of pixels inside an HSV window for a 1920x1080 reference box. */
+    private fun hsvFraction(image: Mat, box: IntArray, low: Scalar, high: Scalar): Double {
+        val w = image.cols(); val h = image.rows()
+        if (w <= 0 || h <= 0) return 0.0
+        val wr = w.toDouble() / ORIG_W
+        val hr = h.toDouble() / ORIG_H
+        val x0 = (box[0] * wr).toInt().coerceIn(0, w)
+        val y0 = (box[1] * hr).toInt().coerceIn(0, h)
+        val x1 = (box[2] * wr).toInt().coerceIn(0, w)
+        val y1 = (box[3] * hr).toInt().coerceIn(0, h)
+        if (x1 <= x0 || y1 <= y0) return 0.0
+        val roi = Mat(image, Rect(x0, y0, x1 - x0, y1 - y0))
+        val hsv = Mat()
+        val mask = Mat()
+        return try {
+            Imgproc.cvtColor(roi, hsv, Imgproc.COLOR_RGB2HSV)
+            org.opencv.core.Core.inRange(hsv, low, high, mask)
+            val total = mask.rows() * mask.cols()
+            if (total <= 0) 0.0 else org.opencv.core.Core.countNonZero(mask).toDouble() / total
+        } catch (_: Throwable) {
+            0.0
+        } finally {
+            mask.release(); hsv.release(); roi.release()
+        }
+    }
+
+    /** 'claw' (machine before the drop), 'capsule' (Buffie ball to tap open) or null. */
+    private fun buffieScene(image: Mat): String? {
+        if (!buffieSkyBoxes.all { hsvFraction(image, it, buffieSkyHsvLow, buffieSkyHsvHigh) >= BUFFIE_SKY_MIN }) {
+            return null
+        }
+        val middle = hsvFraction(image, buffieMiddleBox, buffieYellowHsvLow, buffieYellowHsvHigh)
+        if (middle >= CAPSULE_YELLOW_MIN) return "capsule"
+        if (middle < CLAW_MIDDLE_MAX &&
+            hsvFraction(image, buffieBottomBox, buffieYellowHsvLow, buffieYellowHsvHigh) >= CLAW_BALLS_MIN
+        ) return "claw"
+        return null
+    }
+
+    private fun inBuffieMachine(image: Mat): Boolean =
+            isTemplateInRegion(
+                image, File(statesPath, "buffie_claw.png").absolutePath,
+                rewardRegion("buffie_claw", intArrayOf(860, 0, 300, 720)),
+            ) ||
+            isTemplateInRegion(
+                image, File(statesPath, "buffie_lever.png").absolutePath,
+                rewardRegion("buffie_machine", intArrayOf(160, 850, 200, 220)),
+            )
+
+    private fun inBuffie(image: Mat): Boolean =
+            isTemplateInRegion(
+                image, File(statesPath, "buffie_tap_to_open.png").absolutePath,
+                rewardRegion("buffie_tap_to_open", intArrayOf(740, 940, 440, 135)),
+            ) ||
+            isTemplateInRegion(
+                image, File(statesPath, "buffie.png").absolutePath,
+                rewardRegion("buffie", intArrayOf(780, 335, 230, 190)),
+            )
 
     private fun hasCanisterRow(image: Mat): Boolean {
         val h = image.rows(); val w = image.cols()
@@ -300,25 +450,36 @@ object StateFinder {
         val w = screenshot.cols(); val h = screenshot.rows()
         if (w <= 0 || h <= 0) return null
         // Horizontally centred control; a narrow band keeps this per-frame check cheap.
+        findEnabledControl(screenshot, "reward_continue",
+            (w * 0.30).toInt(), (h * 0.74).toInt(), (w * 0.70).toInt(), (h * 0.96).toInt(), translucent = false)?.let { return it }
+        if (screenshot.channels() != 3) return null
+        val thumb = Mat()
+        try {
+            Imgproc.resize(screenshot, thumb, Size(114.0,64.0), 0.0, 0.0, Imgproc.INTER_NEAREST)
+            val rgb = ByteArray(114 * 64 * 3)
+            if (thumb.get(0,0,rgb) != rgb.size || !RareReveal.matches(rgb)) return null
+        } finally { thumb.release() }
         return findEnabledControl(screenshot, "reward_continue",
-            (w * 0.30).toInt(), (h * 0.74).toInt(), (w * 0.70).toInt(), (h * 0.96).toInt(), translucent = false)
+            (w * 0.71).toInt(), (h * 0.768).toInt(), (w * 0.981).toInt(), (h * 0.938).toInt(),
+            translucent = false, relativeScale = 1.032, threshold = 0.90)
     }
 
     private fun findEnabledControl(
         screenshot: Mat, cue: String, rx0: Int, ry0: Int, rx1: Int, ry1: Int, translucent: Boolean,
+        relativeScale: Double = 1.0, threshold: Double = VideoScreenStateCues.THRESHOLD,
     ): org.opencv.core.Point? {
         val w = screenshot.cols(); val h = screenshot.rows()
         val x0 = rx0.coerceIn(0, w); val x1 = rx1.coerceIn(0, w)
         val y0 = ry0.coerceIn(0, h); val y1 = ry1.coerceIn(0, h)
         if (x1 <= x0 || y1 <= y0) return null
-        val template = loadTemplate(PylaConfig.resolve("images/video_state_cues/$cue.png").absolutePath, w, h)
+        val template = loadTemplate(PylaConfig.resolve("images/video_state_cues/$cue.png").absolutePath, w, h, relativeScale)
         if (template.empty() || template.cols() > x1 - x0 || template.rows() > y1 - y0) return null
         val crop = Mat(screenshot, Rect(x0, y0, x1 - x0, y1 - y0))
         val scores = Mat()
         try {
             Imgproc.matchTemplate(crop, template, scores, Imgproc.TM_CCOEFF_NORMED)
             val match = org.opencv.core.Core.minMaxLoc(scores)
-            if (match.maxVal.isFinite() && match.maxVal > VideoScreenStateCues.THRESHOLD) {
+            if (match.maxVal.isFinite() && match.maxVal > threshold) {
                 val patch = Mat(crop, Rect(match.maxLoc.x.toInt(), match.maxLoc.y.toInt(), template.cols(), template.rows()))
                 val enabled = try {
                     // Correlation alone is brightness-invariant: a darkened disabled control must not
@@ -358,12 +519,23 @@ object StateFinder {
         } finally { cropWhite.release(); templateWhite.release(); scores.release() }
     }
 
+    private fun winnerHeading(image: Mat): Boolean {
+        if (image.cols() != 1136 || image.rows() != 640 || image.channels() != 3) return false
+        val thumb = Mat()
+        try {
+            Imgproc.resize(image, thumb, Size(320.0,180.0),0.0,0.0,Imgproc.INTER_AREA)
+            val top = ByteArray(320*28*3)
+            return thumb.get(0,0,top) == top.size && WinnerHeading.fromRgb(top)
+        } finally { thumb.release() }
+    }
+
     private fun videoScreenState(screenshot: Mat): String? {
-        val matches = VideoScreenStateCues.regions.filter { (name, roi) ->
+        return VideoScreenStateCues.probe { name ->
+            val roi = VideoScreenStateCues.regions.getValue(name)
             val path = PylaConfig.resolve("images/video_state_cues/$name.png").absolutePath
-            isTemplateInRegion(screenshot, path, roi, VideoScreenStateCues.THRESHOLD, slackX = REGION_SLACK_X)
-        }.keys
-        return VideoScreenStateCues.classify(matches)
+            isTemplateInRegion(screenshot, path, roi, VideoScreenStateCues.THRESHOLD, slackX = REGION_SLACK_X) ||
+                (name == "rank_win" && winnerHeading(screenshot))
+        }
     }
 
     /**
@@ -393,7 +565,11 @@ object StateFinder {
         chaosGeneration: Long? = null,
         capturedAtMs: Long = android.os.SystemClock.elapsedRealtime(),
     ): StateObservation {
-        val result = classifyObservation(screenshot, chaosGeneration, capturedAtMs)
+        return pairedObservation(screenshot, chaosGeneration, capturedAtMs, null)
+    }
+
+    internal fun pairedObservation(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?): StateObservation {
+        val result = classifyObservation(screenshot, chaosGeneration, capturedAtMs, lanes)
         if (chaosGeneration != null && result.state != "unknown" && !result.state.startsWith("star_drop_"))
             PhoneVisualCues.revokeChaosContinuation(chaosGeneration)
         return result
@@ -486,21 +662,58 @@ object StateFinder {
      * at all in its outer band, so no menu, shop or match frame can satisfy the test.
      */
     private fun isRewardRevealScreen(screenshot: Mat, capturedAtMs: Long): Boolean {
-        if (hasYouGotHeading(screenshot)) { plainRevealSinceMs = 0L; return true }
-        if (!PhoneVisualCues.isRewardReveal(screenshot)) { plainRevealSinceMs = 0L; return false }
+        if (hasYouGotHeading(screenshot)) { plainRevealSinceMs = 0L; blingSinceMs = 0L; return true }
+        if (!PhoneVisualCues.isRewardReveal(screenshot)) {
+            plainRevealSinceMs = 0L
+            if (!PhoneVisualCues.isBlingReveal(screenshot)) { blingSinceMs = 0L; return false }
+            // Never inherit a timer or continuation grant from a different reward.
+            val start = blingSinceMs
+            if (start == 0L || capturedAtMs < start) { blingSinceMs = capturedAtMs; return false }
+            return capturedAtMs - start >= STANDALONE_REVEAL_MS
+        }
+        blingSinceMs = 0L
         if (capturedAtMs - lastRewardScreenAtMs in 0..REWARD_CHAIN_MS) { plainRevealSinceMs = 0L; return true }
         val since = plainRevealSinceMs
         if (since == 0L || capturedAtMs < since) { plainRevealSinceMs = capturedAtMs; return false }
         return capturedAtMs - since >= STANDALONE_REVEAL_MS
     }
 
+    @Volatile private var blingSinceMs = 0L
     @Volatile private var plainRevealSinceMs = 0L
     private const val STANDALONE_REVEAL_MS = 3_000L
 
-    private fun classifyObservation(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long): StateObservation {
-        val observation = classifyScreen(screenshot, chaosGeneration, capturedAtMs)
+    fun progressClose(image: Mat): org.opencv.core.Point? {
+        if (image.cols() != 1136 || image.rows() != 640 || image.channels() != 3) return null
+        val red = image.get(62, 965) ?: return null
+        if (red.size < 3 || red[0] < 155 || red[1] > 110 || red[2] > 110) return null
+        val thumb = Mat()
+        try {
+            Imgproc.resize(image, thumb, Size(640.0,360.0),0.0,0.0,Imgproc.INTER_AREA)
+            val rgb = ByteArray(640*360*3)
+            if (thumb.get(0,0,rgb) != rgb.size || !ProgressClose.matches(rgb)) return null
+            return org.opencv.core.Point(image.cols()*556.0/640, image.rows()*34.0/360)
+        } finally { thumb.release() }
+    }
+
+    fun newsMargin(image: Mat): org.opencv.core.Point? {
+        if (image.cols() != 1136 || image.rows() != 640 || image.channels() != 3) return null
+        val thumb = Mat()
+        try {
+            Imgproc.resize(image, thumb, Size(160.0,90.0),0.0,0.0,Imgproc.INTER_AREA)
+            val rgb = ByteArray(160*90*3)
+            if (thumb.get(0,0,rgb) != rgb.size || !NewsCard.matches(rgb)) return null
+            return org.opencv.core.Point(image.cols()*151.0/160, image.rows()*63.0/90)
+        } finally { thumb.release() }
+    }
+
+    private fun classifyObservation(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?): StateObservation {
+        val base = classifyScreen(screenshot, chaosGeneration, capturedAtMs, lanes)
+        val observation = if (base.state == "unknown" && newsMargin(screenshot) != null)
+            StateObservation("news_card", neutralIdentity("news_card"))
+        else if (base.state == "unknown" && progressClose(screenshot) != null)
+            StateObservation("progress_close", neutralIdentity("progress_close")) else base
         val state = observation.state
-        if (state != "unknown") unknownSinceMs = 0L
+        if (state != "unknown") { unknownSinceMs = 0L; blingSinceMs = 0L }
         if (state.startsWith("star_drop_") || state == "reward_continue" || state == "trophy_reward") {
             lastRewardScreenAtMs = capturedAtMs
         } else if (state == "unknown" && isRewardRevealScreen(screenshot, capturedAtMs)) {
@@ -525,36 +738,79 @@ object StateFinder {
 
     @Volatile private var unknownSinceMs = 0L
 
-    private fun classifyScreen(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long): StateObservation {
-        val gameResult = findGameResult(screenshot)
+    private fun classifyScreen(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?): StateObservation {
+        val start = System.nanoTime()
+        val cpu = android.os.Debug.threadCpuTimeNanos()
+        // Each lazy belongs to this capture alone. Future.get publishes every worker's
+        // writes before selection. No chaos/chain mutation, HUD detection or dispatch
+        // in speculative readers. The checker retains serial short-circuit evaluation.
+        val resultProbe by lazy(LazyThreadSafetyMode.NONE) { findGameResult(screenshot) }
+        val video by lazy(LazyThreadSafetyMode.NONE) { videoScreenState(screenshot) }
+        val rewardControl by lazy(LazyThreadSafetyMode.NONE) { findRewardContinue(screenshot) != null }
+        val drop by lazy(LazyThreadSafetyMode.NONE) {
+            if (inNanoNoodles(screenshot)) "nano_noodles"
+            else inStarDrop(screenshot)?.let { "star_drop_$it" } ?: when {
+                inTrophyReward(screenshot) -> "trophy_reward"
+                inPrestigeMilestone(screenshot) -> "prestige_milestone"
+                else -> null
+            }
+        }
+        val buff by lazy(LazyThreadSafetyMode.NONE) {
+            val scene = buffieScene(screenshot)
+            when {
+                scene == "claw" || (scene == null && inBuffieMachine(screenshot)) -> "buffie_machine"
+                scene == "capsule" || inBuffie(screenshot) -> "buffie"
+                else -> null
+            }
+        }
+        val inLobbyHit by lazy(LazyThreadSafetyMode.NONE) { inLobby(screenshot) }
+        val inMatchMakingHit by lazy(LazyThreadSafetyMode.NONE) { inMatchMaking(screenshot) }
+        val inBrawlerSelectionHit by lazy(LazyThreadSafetyMode.NONE) { inBrawlerSelection(screenshot) }
+        val inShopHit by lazy(LazyThreadSafetyMode.NONE) { inShop(screenshot) }
+        val inOfferPopupHit by lazy(LazyThreadSafetyMode.NONE) { inOfferPopup(screenshot) }
+        val inBrawlPassHit by lazy(LazyThreadSafetyMode.NONE) { inBrawlPass(screenshot) }
+        val inStarRoadHit by lazy(LazyThreadSafetyMode.NONE) { inStarRoad(screenshot) }
+        val inPresentHit by lazy(LazyThreadSafetyMode.NONE) { inPresent(screenshot) }
+        val inDailyWinsHit by lazy(LazyThreadSafetyMode.NONE) { inDailyWins(screenshot) }
+        if (lanes != null) {
+            lanes.read({ resultProbe }, { drop ?: buff }, {
+                video != null || rewardControl || inLobbyHit || inMatchMakingHit || inBrawlerSelectionHit ||
+                    inShopHit || inOfferPopupHit || inBrawlPassHit || inStarRoadHit || inPresentHit || inDailyWinsHit
+            })
+            com.pyla.ai.diagnostics.DiagnosticLog.sample("vision.parallel",
+                "joined_ms=${(System.nanoTime() - start) / 1_000_000L}", 1500)
+        }
+        val gameResult = resultProbe
+        val resultsAt = System.nanoTime()
+        val resultsCpu = android.os.Debug.threadCpuTimeNanos()
         // The loose 0.70 word templates can fire on the ranked result heading: "Rank: 5"
         // correlated exactly 0.70 with DRAW and was booked as a draw. That screen has its own
         // four independent cues, which take precedence over a generic word match.
-        val rankedScreen = if (gameResult in GENERIC_RESULTS) videoScreenState(screenshot)
+        val rankedScreen = if (gameResult in GENERIC_RESULTS) video
             ?.takeIf { it == "end_ranked" || it == "result_preview" } else null
         rankedScreen?.let { return StateObservation(it, neutralIdentity(it)) }
         gameResult?.let {
             PylaLog.p(TAG, "State: end_$it (${screenshot.cols()}x${screenshot.rows()})")
             return StateObservation("end_$it", neutralIdentity("end_$it"))
         }
-        videoScreenState(screenshot)?.let { return StateObservation(it, neutralIdentity(it)) }
-        if (findRewardContinue(screenshot) != null) {
+        video?.let { return StateObservation(it, neutralIdentity(it)) }
+        val videoAt = System.nanoTime()
+        val videoCpu = android.os.Debug.threadCpuTimeNanos()
+        if (rewardControl) {
             PylaLog.p(TAG, "State: reward_continue")
             return StateObservation("reward_continue", neutralIdentity("reward_continue"))
         }
         val chaosDrop = PhoneVisualCues.isChaosDrop(screenshot, chaosGeneration = chaosGeneration, capturedAtMs = capturedAtMs)
+        val chaosAt = System.nanoTime()
+        val chaosCpu = android.os.Debug.threadCpuTimeNanos()
         if (chaosDrop)
             return StateObservation("star_drop_regular", neutralIdentity("star_drop_regular"))
-        if (inNanoNoodles(screenshot)) { PylaLog.p(TAG, "State: nano_noodles"); return StateObservation("nano_noodles", neutralIdentity("nano_noodles")) }
-        inStarDrop(screenshot)?.let {
-            PylaLog.p(TAG, "State: star_drop_$it")
-            return StateObservation("star_drop_$it", neutralIdentity("star_drop_$it"))
-        }
-        if (inTrophyReward(screenshot)) { PylaLog.p(TAG, "State: trophy_reward"); return StateObservation("trophy_reward", neutralIdentity("trophy_reward")) }
-        if (inPrestigeMilestone(screenshot)) { PylaLog.p(TAG, "State: prestige_milestone"); return StateObservation("prestige_milestone", neutralIdentity("prestige_milestone")) }
-        if (inLobby(screenshot)) { PylaLog.p(TAG, "State: lobby"); return StateObservation("lobby", neutralIdentity("lobby")) }
-        if (inMatchMaking(screenshot)) { PylaLog.p(TAG, "State: match_making"); return StateObservation("match_making", neutralIdentity("match_making")) }
-        if (inBrawlerSelection(screenshot)) {
+        drop?.let { return StateObservation(it, neutralIdentity(it)) }
+        val dropsAt = System.nanoTime()
+        val dropsCpu = android.os.Debug.threadCpuTimeNanos()
+        if (inLobbyHit) { PylaLog.p(TAG, "State: lobby"); return StateObservation("lobby", neutralIdentity("lobby")) }
+        if (inMatchMakingHit) { PylaLog.p(TAG, "State: match_making"); return StateObservation("match_making", neutralIdentity("match_making")) }
+        if (inBrawlerSelectionHit) {
             // Heart alone is not menu identity: it is corroborated by a second independent menu
             // control, and any visible in-match HUD control vetoes the menu classification.
             val identity = MenuIdentityAdmission.evaluate(
@@ -572,7 +828,7 @@ object StateFinder {
             }
             return StateObservation(published, identity)
         }
-        if (inShop(screenshot)) {
+        if (inShopHit) {
             val identity = MenuIdentityAdmission.evaluate(
                 state = "shop",
                 primaryControl = true,
@@ -588,13 +844,32 @@ object StateFinder {
             }
             return StateObservation(published, identity)
         }
-        if (inOfferPopup(screenshot)) { PylaLog.p(TAG, "State: popup"); return StateObservation("popup", neutralIdentity("popup")) }
-        if (inBrawlPass(screenshot) || inStarRoad(screenshot)) {
+        if (inOfferPopupHit) { PylaLog.p(TAG, "State: popup"); return StateObservation("popup", neutralIdentity("popup")) }
+        if (inBrawlPassHit || inStarRoadHit) {
             PylaLog.p(TAG, "State: shop (brawl_pass/star_road)")
             // These two screens carry their own configured control template, so their identity is
             // not ambiguous and needs no corroboration.
             return StateObservation("shop", MenuIdentityAdmission.confirmedByOwnControl("shop", "brawl_pass_or_star_road"))
         }
+        if (inPresentHit) { PylaLog.p(TAG, "State: present"); return StateObservation("present", neutralIdentity("present")) }
+        if (inDailyWinsHit) { PylaLog.p(TAG, "State: daily_wins"); return StateObservation("daily_wins", neutralIdentity("daily_wins")) }
+        val menusAt = System.nanoTime()
+        val menusCpu = android.os.Debug.threadCpuTimeNanos()
+        buff?.let { return StateObservation(it, neutralIdentity(it)) }
+        val end = System.nanoTime()
+        val endCpu = android.os.Debug.threadCpuTimeNanos()
+        val cpuMs = (endCpu - cpu) / 1_000_000L
+        val stageCpu = listOf(cpu, resultsCpu, videoCpu, chaosCpu, dropsCpu, menusCpu, endCpu)
+            .zipWithNext { a, b -> (b - a) / 1_000_000L }.joinToString(",")
+        val lane = when (Thread.currentThread().name) {
+            "PylaMenuReader" -> "pair"
+            "pyla-state-checker" -> "checker"
+            else -> "other"
+        }
+        val stages = listOf(start, resultsAt, videoAt, chaosAt, dropsAt, menusAt, end)
+            .zipWithNext { a, b -> (b - a) / 1_000_000L }.joinToString(",")
+        if (lanes == null) com.pyla.ai.diagnostics.DiagnosticLog.sample("vision.cost.$lane",
+            "wall_ms=${(end - start) / 1_000_000L} cpu_ms=$cpuMs stages_ms=$stages stages_cpu_ms=$stageCpu", 1500)
         PylaLog.p(TAG, "State: unknown (no positive menu evidence)")
         return StateObservation("unknown", neutralIdentity("unknown"))
     }

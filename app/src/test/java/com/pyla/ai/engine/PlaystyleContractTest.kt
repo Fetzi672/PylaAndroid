@@ -23,6 +23,14 @@ import kotlin.math.hypot
  * this contract and stays covered by the existing engine/input tests.
  */
 class PlaystyleContractTest {
+    @Test fun targetDiagnosticsKeepUnroundedBoundaryAndRejectInvalidGeometry() {
+        assertEquals("NONE", targetBand(null, 100))
+        assertEquals("INVALID", targetBand(Double.NaN, 100))
+        assertEquals("INVALID", targetBand(1.0, 0))
+        assertEquals("IN_RANGE", targetBand(100.0, 100))
+        assertEquals("OUTSIDE", targetBand(100.01, 100))
+    }
+
 
     private fun assertClose(expected: Double, actual: Double, eps: Double = 1e-9) {
         assertTrue("expected $expected but was $actual", abs(expected - actual) <= eps)

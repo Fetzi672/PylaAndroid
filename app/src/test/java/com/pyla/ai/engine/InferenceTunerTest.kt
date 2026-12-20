@@ -7,6 +7,78 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InferenceTunerTest {
+    @Test fun asynchronousTerrainHonorsTwoReservationsThenRuns() {
+        assertFalse(InferenceTuner.startTerrain(true, true, true, 0))
+        assertFalse(InferenceTuner.startTerrain(true, true, true, 1))
+        assertTrue(InferenceTuner.startTerrain(true, true, true, 2))
+        assertFalse(InferenceTuner.startTerrain(true, true, false, 2))
+        assertFalse(InferenceTuner.startTerrain(false, false, true, 2))
+        assertTrue(InferenceTuner.startTerrain(true, false, true, 0))
+    }
+    @Test fun mixedWindowPreservesLastPlayerDetailUnlessDeadlineExceeded() {
+        val mixed = listOf(2063L, 1035L, 1712L, 1202L, 1637L, 427L)
+        assertTrue(EntityModelVariants.liveDowngrade(mixed, 448, false))
+        assertFalse(EntityModelVariants.liveDowngrade(mixed, 448, true))
+        val overloaded = listOf(400L, 400L, 2900L, 2900L, 2900L, 2900L)
+        for (visible in listOf(false, true)) {
+            assertTrue(EntityModelVariants.liveDowngrade(overloaded, 448, visible))
+            assertFalse(EntityModelVariants.liveDowngrade(List(4) { 1200L } + listOf(2100L,2100L),448,visible))
+        }
+        assertTrue(EntityModelVariants.liveDowngrade(mixed, 512, false))
+        assertTrue(EntityModelVariants.liveDowngrade(mixed.dropLast(1) + 3100L, 448, true))
+        assertTrue(EntityModelVariants.liveDowngrade(List(5) { 1650L } + 400L, 448, false))
+    }
+
+    @Test fun slowAutomaticXnnpackAvoidsCompetingPoolsOnSmallerCanvas() {
+        assertEquals(1, InferenceTuner.tierThreads(2, "XNNPACK", 1200L))
+        assertEquals(2, InferenceTuner.tierThreads(2, "XNNPACK", null)) // explicit or untuned
+        assertEquals(2, InferenceTuner.tierThreads(2, "XNNPACK", 200L))
+        assertEquals(3, InferenceTuner.tierThreads(3, "NNAPI", 1200L))
+    }
+
+    @Test fun expensiveWallsPreserveAdjacentObservationBudgetWithoutStarvation() {
+        assertTrue(InferenceTuner.reservePair(1100, 900, 0, 3000))
+        assertTrue(InferenceTuner.reservePair(1100, 900, 1, 3000))
+        assertFalse(InferenceTuner.reservePair(1100, 900, 2, 3000))
+        assertFalse(InferenceTuner.reservePair(500, 900, 0, 3000))
+        assertFalse(InferenceTuner.reservePair(1550, 100, 0, 3000))
+    }
+
+    @Test fun emptyLoadingWindowDoesNotTradeAwayLastPlayerDetail() {
+        val samples = listOf(2481L,3118L,2267L,2590L,1891L,1140L)
+        assertTrue(EntityModelVariants.liveDowngrade(samples,448,false))
+        assertTrue(samples.none { EntityModelVariants.collectTierCost(448, false, it) })
+        assertTrue(EntityModelVariants.collectTierCost(448, true, 3118L))
+        assertTrue(EntityModelVariants.collectTierCost(512, false, 3118L))
+    }
+
+    @Test fun lastDetailStepDebouncesOnlyIsolatedNonPlayerDeadlineOutliers() {
+        fun switch(ms: List<Long>, player: Boolean = false, width: Int = 448) =
+            EntityModelVariants.liveDowngrade(ms, width, player)
+        assertFalse(switch(listOf(1637L, 4308L)))
+        assertTrue(switch(listOf(4308L, 3010L)))
+        assertTrue(switch(listOf(4308L), player = true))
+        assertTrue(switch(listOf(4308L), width = 512))
+        assertTrue(switch(List(6) { 1600L }))
+        assertFalse(switch(List(5) { 900L } + 4308L))
+        assertTrue(switch(List(5) { 1800L } + 4308L))
+    }
+
+    @Test fun terrainLeavesDispatchHeadroomEvenAfterLearningButNeverStarves() {
+        assertTrue(InferenceTuner.deferTerrain(false, 750, 0, 800))
+        assertFalse(InferenceTuner.deferTerrain(false, 750, 0, 1500))
+        assertFalse(InferenceTuner.deferTerrain(false, 750, InferenceTuner.MAX_TERRAIN_DEFERRALS, 100))
+        assertFalse(InferenceTuner.deferTerrain(false, 0, 0, 100))
+    }
+
+    @Test fun changingCanvasKeepsMeasuredXnnpackOnlyOnAuto() {
+        assertTrue(InferenceTuner.keepXnnpack("auto", "XNNPACK"))
+        assertFalse(InferenceTuner.keepXnnpack("auto", null))
+        assertFalse(InferenceTuner.keepXnnpack("auto", "NNAPI"))
+        assertFalse(InferenceTuner.keepXnnpack("gpu", "XNNPACK"))
+        assertFalse(InferenceTuner.keepXnnpack("cpu", "XNNPACK"))
+    }
+
     @Test fun moreThreadsAreRejectedWhenTheyAreSlower() {
         // Measured on the 16:9 test device: 1 thread 262 ms, 2 threads 228 ms, 3 threads 332 ms.
         val asked = ArrayList<Int>()
@@ -100,5 +172,44 @@ class InferenceTunerTest {
         assertEquals(emptyList<String>(), names(960, 720))  // 4:3
         assertEquals(emptyList<String>(), names(720, 1280)) // portrait
         assertEquals(emptyList<String>(), names(0, 0))
+    }
+
+    @Test fun aSlowSingleInferenceDowngradesBeforeAFullWindow() {
+        // Admission cannot happen when inference alone exceeds the 3 s frame freshness limit.
+        assertTrue(EntityModelVariants.shouldDowngrade(listOf(4_500L)))
+        assertTrue(EntityModelVariants.shouldDowngrade(listOf(100L, 3_001L)))
+        assertFalse(EntityModelVariants.shouldDowngrade(listOf(4_500L, 100L))) // only the recent sample decides
+        assertFalse(EntityModelVariants.shouldDowngrade(emptyList()))
+        assertFalse(EntityModelVariants.shouldDowngrade(listOf(200L, 200L, 200L, 200L, 200L)))
+        // Once the window is full, a median over the budget switches even below the hard limit.
+        assertTrue(EntityModelVariants.shouldDowngrade(listOf(500L, 500L, 500L, 100L, 100L, 100L)))
+        assertFalse(EntityModelVariants.shouldDowngrade(listOf(150L, 150L, 150L, 150L, 150L, 150L)))
+    }
+
+    @Test fun retainDetailWhenOnlySoftBudgetIsMissedAt512() {
+        fun switch(ms: Long, width: Int, n: Int = 6) =
+            EntityModelVariants.shouldDowngrade(List(n) { ms }, nextWidth = width)
+        assertTrue(switch(306L, 512))
+        assertFalse(switch(306L, 448))
+        assertFalse(switch(1500L, 448))
+        assertTrue(switch(1501L, 448))
+        assertTrue(switch(3001L, 448, 1))
+    }
+
+    @Test fun initialTierUsesMeasuredLatencyWithoutSkippingSafety() {
+        val candidates = EntityModelVariants.candidates(1136, 640)
+        assertEquals(0, EntityModelVariants.initialCandidateIndex(candidates, null))
+        assertEquals(0, EntityModelVariants.initialCandidateIndex(candidates, 150L))
+        assertEquals(1, EntityModelVariants.initialCandidateIndex(candidates, 800L))
+        assertEquals(2, EntityModelVariants.initialCandidateIndex(candidates, 3_500L))
+        assertEquals(-1, EntityModelVariants.initialCandidateIndex(emptyList(), 800L))
+    }
+
+    @Test fun tuningBudgetAndSlowSampleGuardStopUnboundedTuning() {
+        assertTrue(InferenceTuner.tuningBudgetRemaining(0L))
+        assertTrue(InferenceTuner.tuningBudgetRemaining(InferenceTuner.TUNE_BUDGET_MS - 1))
+        assertFalse(InferenceTuner.tuningBudgetRemaining(InferenceTuner.TUNE_BUDGET_MS))
+        assertTrue(InferenceTuner.measureSecondSample(InferenceTuner.SLOW_SAMPLE_MS))
+        assertFalse(InferenceTuner.measureSecondSample(InferenceTuner.SLOW_SAMPLE_MS + 1))
     }
 }

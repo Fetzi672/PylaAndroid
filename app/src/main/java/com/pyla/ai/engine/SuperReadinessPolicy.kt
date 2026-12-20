@@ -44,6 +44,8 @@ class SuperReadinessPolicy private constructor(
     }
 
     companion object {
+        // Native-scale first, then the measured enlarged ready-state artwork.
+        internal val skullScales = listOf(1.0, 1.05)
         private val FACTORY_REGION = listOf(1460, 830, 1560, 930)
 
         fun defaults(): SuperReadinessPolicy = SuperReadinessPolicy(0.25, null)

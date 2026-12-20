@@ -20,6 +20,7 @@ class InputService : AccessibilityService() {
 
     /** One optional request authority. Once denied, retries cannot revive it. */
     private class Authority(private val guard: () -> Boolean) {
+        fun acknowledgeMovement() { (guard as? com.pyla.ai.engine.MovementReceipt)?.acknowledge() }
         private var denied = false
         fun allows(op: String = "dispatchGate"): Boolean {
             if (!denied) {
@@ -302,6 +303,15 @@ class InputService : AccessibilityService() {
         }
     }
 
+    fun navigationSwipeOnce(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long, guard: () -> Boolean) {
+        val authority = Authority(guard)
+        if (!authority.allows()) return
+        handler.post {
+            if (!authority.allows()) return@post
+            enqueueAndPump(Pending(x1, y1, x2, y2, durationMs.coerceIn(1, 10_000), authority, replayable = false))
+        }
+    }
+
     fun releaseKey(key: String) {
         if (key != "attack") return
         handler.post {
@@ -412,7 +422,17 @@ class InputService : AccessibilityService() {
             PylaLog.w(TAG, "dispatch failed: ${t.message}")
             false
         }
+        // An UP-only stroke resets isDown; it never confirms a queued replacement.
+        if (accepted && joystickCh.isDown && joystickCh.wantDown) joystickCh.authority?.acknowledgeMovement()
         PipelineTimingTelemetry.elapsed(Stage.INPUT_SUBMISSION, diagnosticNativeStarted)
+        // Observe host looper delay separately from Android gesture completion. No retries.
+        if (accepted && (diagnosticDispatchId % 8L == 2L || queuedForGesture.isNotEmpty())) {
+            val postedAt = PipelineTimingTelemetry.nowMs()
+            handler.post {
+                val lag = PipelineTimingTelemetry.nowMs() - postedAt
+                DiagnosticLog.sample("input.looper", "dispatch=$diagnosticDispatchId delay_ms=$lag")
+            }
+        }
         DiagnosticLog.sample("input.gesture.dispatch", "dispatch=$diagnosticDispatchId accepted=$accepted strokes=$strokeCount (API acknowledgement only)")
         if (!accepted) {
             PipelineTimingTelemetry.interruption("ANDROID_REJECTED")

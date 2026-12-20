@@ -12,7 +12,9 @@
     "9": "heal_pad",
     "10": "speed",
     "11": "slow",
-    "12": "damage"
+    "12": "damage",
+    "13": "fragile",
+    "14": "gas"
   },
   "width": 832,
   "height": 480,
@@ -21,5 +23,7 @@
     "class_ids": "uint8 [1,480,832] argmax class",
     "confidence": "float32 [1,480,832] softmax probability of that class"
   },
-  "target": "projected ground occupancy"
+  "target": "projected ground occupancy",
+  "training_run": "terrain20k_v16_fine_832/weights/best.pt",
+  "sha256": "3b4abff6df082583d113079bb26c14e9c89802c5726efb3c300a66e696427622"
 }

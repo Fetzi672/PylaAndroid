@@ -14,6 +14,13 @@ class StageManager(
     val getState: () -> String?,
     val playstyleInfo: Map<String, Any>,
     private val navigationAllowed: () -> Boolean = { false },
+    /**
+     * Fresh positive lobby evidence provider wired by BotEngine. It only observes and admits the
+     * existing state authority (two distinct fresh lobby captures); it grants no authority itself.
+     * The default fails closed so an unconfigured StageManager never starts a match.
+     */
+    private val confirmLobbyStart: () -> Boolean = { false },
+    private val lobbyDeadline: () -> Long = { 0L },
 ) {
     companion object {
         private const val TAG = "PylaStage"
@@ -38,7 +45,8 @@ class StageManager(
             "lobby", "shop", "brawler_selection", "popup", "defeated", "trophy_reward",
             "prestige_milestone", "nano_noodles",
             "star_drop_regular", "star_drop_angelic", "star_drop_demonic", "star_drop_starr_nova",
-            "end_victory", "end_defeat", "end_draw", "end_ranked", "reward_continue", "reward_reveal",
+            "present", "daily_wins", "buffie_machine", "buffie",
+            "end_victory", "end_defeat", "end_draw", "end_ranked", "reward_continue", "reward_reveal", "news_card", "progress_close",
             "end_trio_showdown_0", "end_trio_showdown_1", "end_trio_showdown_2", "end_trio_showdown_3",
         )
     }
@@ -46,6 +54,8 @@ class StageManager(
     val trophyObserver = TrophyObserver()
     private val defeatedExitGate = DefeatedExitGate()
     private val resultExitGate = DefeatedExitGate(screen = "end_ranked")
+    private val newsGate = DefeatedExitGate(screen = "news_card", maxAgeMs = 1200L, maxAttempts = 1)
+    private val progressGate = DefeatedExitGate(screen = "progress_close", maxAgeMs = 1200L, maxAttempts = 1)
     private val rewardContinueGate = DefeatedExitGate(screen = "reward_continue")
     /** Positive menu identity gate for the upper-left BACK (see [quitShop]). */
     private val menuBackGate = MenuBackAdmission()
@@ -79,6 +89,8 @@ class StageManager(
         defeatedExitGate.invalidate(android.os.SystemClock.elapsedRealtime())
         resultExitGate.invalidate(android.os.SystemClock.elapsedRealtime())
         rewardContinueGate.invalidate(android.os.SystemClock.elapsedRealtime())
+        newsGate.invalidate(android.os.SystemClock.elapsedRealtime())
+        progressGate.invalidate(android.os.SystemClock.elapsedRealtime())
         menuBackGate.invalidate()
     }
 
@@ -86,6 +98,8 @@ class StageManager(
         defeatedExitGate.screenChanged(state)
         resultExitGate.screenChanged(state)
         rewardContinueGate.screenChanged(state)
+        newsGate.screenChanged(state)
+        progressGate.screenChanged(state)
     }
 
     /**
@@ -187,7 +201,7 @@ class StageManager(
             return
         }
         DiagnosticLog.event("navigation.$phase", "reason=visible_enabled_control attempt=${ticket.serial}")
-        BotStatus.action(if (screen == "reward_continue") "Pressing visible CONTINUE" else "Pressing visible EXIT")
+        BotStatus.action(if (screen == "progress_close") "Closing progress reminder" else if (screen == "news_card") "Dismissing announcement via dim margin" else if (screen == "reward_continue") "Pressing visible CONTINUE" else "Pressing visible EXIT")
         windowController.guardedNavigationTap(observation.x, observation.y, guard)
     }
 
@@ -210,9 +224,12 @@ class StageManager(
         defeatedExitGate.screenChanged(state)
         resultExitGate.screenChanged(state)
         rewardContinueGate.screenChanged(state)
+        newsGate.screenChanged(state)
+        progressGate.screenChanged(state)
         DiagnosticLog.event("stage.do_state", "state=$state queue=${brawlersPickData.size}")
         PylaLog.p(TAG, "doState: $state")
         BotStatus.action("doState: $state")
+        if (state == "lobby") return startGame()
         // One invocation per dispatched state, bound to the lifecycle epoch current right now.
         val invocation = beginNavigation()
         if (invocation == null) {
@@ -224,11 +241,21 @@ class StageManager(
             "popup" -> closePopUp(invocation)
             "defeated" -> exitDefeated(invocation)
             "end_ranked" -> exitResult(invocation)
+            "progress_close" -> {
+                exitVisibleControl(invocation, state, progressGate, "progress_close", StateFinder::progressClose)
+                if (invocation.await(160)) exitVisibleControl(invocation, state, progressGate, "progress_close", StateFinder::progressClose)
+            }
+            "news_card" -> {
+                exitVisibleControl(invocation, state, newsGate, "news_margin", StateFinder::newsMargin)
+                if (invocation.await(160)) exitVisibleControl(invocation, state, newsGate, "news_margin", StateFinder::newsMargin)
+            }
             "reward_continue" -> continueReward(invocation)
             "match", "match_making", "match_start", "result_preview", "transition" -> {}
-            "lobby" -> startGame(invocation)
             "star_drop_regular", "star_drop_angelic", "star_drop_demonic", "star_drop_starr_nova" ->
                 clickStarDrop(invocation, state)
+            "present", "daily_wins" -> handleDailyWins(invocation, state)
+            "buffie_machine" -> clickBuffieMachine(invocation)
+            "buffie" -> openBuffie(invocation)
             "trophy_reward", "reward_reveal" ->
                 windowController.guardedNavigationPress("proceed", 20L, invocation.action(state))
             "prestige_milestone" -> handlePrestige(invocation)
@@ -238,7 +265,7 @@ class StageManager(
         }
     }
 
-    private fun startGame(invocation: Invocation) {
+    private fun startGame() {
         val currentBrawler = brawlersPickData[0]["brawler"].toString()
         val typeOfPush = brawlersPickData[0]["type"].toString()
         val currentValue = if (typeOfPush == "trophies") trophyObserver.currentTrophies else trophyObserver.currentWins
@@ -249,14 +276,21 @@ class StageManager(
         )
         val value = values[typeOfPush] ?: trophyObserver.currentTrophies
         val pushUntil = toInt(brawlersPickData[0]["push_until"], 1000)
+        if (value >= pushUntil && brawlersPickData.size <= 1) {
+            throw IllegalStateException("All brawler push targets reached. Bot idle.")
+        }
+        if (closed || !confirmLobbyStart()) {
+            DiagnosticLog.sample("navigation.denied", "phase=play_start reason=fresh_lobby_pair_unconfirmed", 3000)
+            return
+        }
+        val invocation = beginNavigation() ?: return
+        if (!invocation.isLive || getState() != "lobby") return
+        var evidenceNeedsRefresh = false
 
         if (value >= pushUntil) {
+            evidenceNeedsRefresh = true
             DiagnosticLog.event("stage.push_target_reached", "brawler=$currentBrawler $typeOfPush=$value target=$pushUntil")
             Log.i(TAG, "Brawler $currentBrawler reached target ($value >= $pushUntil)")
-            if (brawlersPickData.size <= 1) {
-                Log.w(TAG, "No more brawlers. Stopping.")
-                throw IllegalStateException("All brawler push targets reached. Bot idle.")
-            }
             brawlersPickData.removeAt(0)
             val next = brawlersPickData[0]
             val nextBrawler = next["brawler"].toString()
@@ -284,10 +318,28 @@ class StageManager(
             }
         }
 
+        if (evidenceNeedsRefresh && (closed || !confirmLobbyStart())) {
+            DiagnosticLog.sample("navigation.denied", "phase=play_start reason=fresh_lobby_pair_unconfirmed", 10_000)
+            return
+        }
         windowController.releaseMovement()
-        windowController.guardedNavigationPress("proceed", 20L, invocation.action("lobby"))
-        PylaLog.p(TAG, "Pressed to start a match")
-        BotStatus.action("Pressed PLAY (proceed)")
+        val guard = invocation.action("lobby")
+        if (closed || !invocation.isLive || !guard()) {
+            DiagnosticLog.sample("navigation.denied", "phase=play_start reason=evidence_or_authority", 10_000)
+            return
+        }
+        val deadline = lobbyDeadline()
+        windowController.guardedNavigationPress("proceed", 20L) {
+            guard() && android.os.SystemClock.elapsedRealtime() <= deadline
+        }
+        // Only claim the press when the same live guard still admits after issue; a denial is
+        // reported by the window layer and must never be logged as a dispatched PLAY.
+        if (!guard()) {
+            DiagnosticLog.sample("navigation.denied", "phase=play_start reason=evidence_or_authority", 10_000)
+            return
+        }
+        PylaLog.p(TAG, "Requested PLAY; awaiting game response")
+        BotStatus.action("Requesting PLAY (proceed)")
         invocation.await(2_000)
     }
 
@@ -470,6 +522,106 @@ class StageManager(
         invocation.await(2_000)
     }
 
+
+    /** Fresh capture classified by the real production StateFinder; null on capture failure. */
+    private fun observeRewardScreen(): Pair<String, Long>? = try {
+        val captured = windowController.screenshot()
+        val mat = PylaUtils.frameToMat(captured)
+        try {
+            StateFinder.getState(mat, null, captured.capturedAtMs) to captured.capturedAtMs
+        } finally {
+            mat.release()
+        }
+    } catch (t: Throwable) {
+        DiagnosticLog.failure("stage", "reward_capture", "failed", t)
+        null
+    }
+
+    private fun rewardNow() = android.os.SystemClock.elapsedRealtime()
+
+    private fun confirmed(expected: String, previous: Long): Long? {
+        val (observed, stamp) = observeRewardScreen() ?: return null
+        return stamp.takeIf { RewardFlow.accept(expected, observed, stamp, previous, rewardNow()) }
+    }
+
+    private fun handleDailyWins(invocation: Invocation, initial: String) = rewardSteps(invocation, initial)
+    private fun openBuffie(invocation: Invocation) = rewardSteps(invocation, "buffie")
+
+    private fun rewardSteps(invocation: Invocation, expected: String) {
+        val live = invocation.action(expected)
+        var previous = 0L
+        val limit = when (expected) {
+            "present" -> RewardFlow.PRESENT_MAX_ROUNDS * RewardFlow.PRESENT_SWIPES_PER_ROUND
+            "daily_wins" -> 1
+            "buffie" -> RewardFlow.BUFFIE_MAX_TAPS
+            else -> return
+        }
+        repeat(limit) { i ->
+            if (!live()) return
+            val stamp = confirmed(expected, previous) ?: return
+            previous = stamp
+            val guard = { live() && RewardFlow.fresh(stamp, rewardNow()) }
+            if (!guard()) return
+            if (expected == "present") {
+                val w = windowController.width / 1920f
+                val h = windowController.height / 1080f
+                if (w <= 0 || h <= 0) return
+                val n = RewardFlow.PRESENT_SWIPES_PER_ROUND
+                val (dx, dy) = RewardFlow.swipeDirection(i / n, i % n)
+                val cx = RewardFlow.PRESENT_CENTER_X
+                val cy = RewardFlow.PRESENT_CENTER_Y
+                val r = RewardFlow.PRESENT_SWIPE_HALF_LENGTH
+                windowController.guardedNavigationSwipe((cx-dx*r)*w, (cy-dy*r)*h,
+                    (cx+dx*r)*w, (cy+dy*r)*h, RewardFlow.PRESENT_SWIPE_MS, guard)
+                if (!invocation.await(200L)) return
+            } else {
+                if (expected == "buffie" && !RewardFlow.buffieTapAllowed(expected, i)) return
+                val (mx, my) = com.pyla.ai.capture.InputCoordinates.press("middle")
+                if (mx < 0 || my < 0) return
+                windowController.guardedNavigationTap(mx.toFloat(), my.toFloat(), guard)
+                if (!invocation.await(if (expected == "daily_wins") 1000L else RewardFlow.BUFFIE_TAP_INTERVAL_MS)) return
+            }
+        }
+    }
+
+    private fun buffieButtonPoint(): Pair<Float, Float> {
+        val configured = try {
+            PylaConfig.load("cfg/buttons_config.toml").getIntArray("buffie_machine")
+        } catch (_: Throwable) {
+            emptyList<Int>()
+        }
+        val bx = if (configured.size >= 2 && configured[0] > 0) configured[0] else 1700
+        val by = if (configured.size >= 2 && configured[1] > 0) configured[1] else 860
+        val w = windowController.width
+        val h = windowController.height
+        if (w <= 0 || h <= 0) return -1f to -1f
+        val x = bx.toFloat() * w / 1920f
+        val y = by.toFloat() * h / 1080f
+        if (!x.isFinite() || !y.isFinite() || x < 0f || y < 0f || x >= w || y >= h) return -1f to -1f
+        return x to y
+    }
+
+    private fun clickBuffieMachine(invocation: Invocation) {
+        val live = invocation.action("buffie_machine")
+        if (!live()) return
+        val (bx, by) = buffieButtonPoint()
+        if (bx < 0f || by < 0f) return
+        val seen = java.util.concurrent.atomic.AtomicLong(confirmed("buffie_machine", 0) ?: return)
+        val deadline = rewardNow() + RewardFlow.CLAW_HOLD_MAX_MS
+        val holdGuard = { live() && rewardNow() < deadline && RewardFlow.fresh(seen.get(), rewardNow()) }
+        if (!holdGuard()) return
+        try {
+            windowController.click(bx, by, 20L, touchUp = false, touchDown = true, guard = holdGuard)
+            while (holdGuard() && invocation.await(200L)) {
+                val stamp = confirmed("buffie_machine", seen.get()) ?: break
+                if (!holdGuard()) break
+                seen.set(stamp)
+            }
+        } finally {
+            seen.set(0)
+            windowController.click(bx, by, touchDown = false, touchUp = true)
+        }
+    }
 
     private fun clickStarDrop(invocation: Invocation, state: String) {
         val dropType = state.removePrefix("star_drop_")

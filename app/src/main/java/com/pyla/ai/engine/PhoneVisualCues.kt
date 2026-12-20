@@ -24,9 +24,9 @@ object PhoneVisualCues {
         chaosGate.invalidate(SystemClock.elapsedRealtime(), expectedGeneration)
     }
 
-    private fun template(name: String, w: Int, h: Int): Mat? {
-        val unit = com.pyla.ai.capture.UiLayout.unit(w, h, 720.0)
-        val key = "$name:$w:$h"
+    private fun template(name: String, w: Int, h: Int, factor: Double = 1.0): Mat? {
+        val unit = com.pyla.ai.capture.UiLayout.unit(w, h, 720.0) * factor
+        val key = "$name:$w:$h:$factor"
         templates[key]?.let { return it }
         return try {
             val bytes = PylaApp.ctx().assets.open("pyla/images/phone_feedback_cues/$name.png").use { it.readBytes() }
@@ -50,8 +50,8 @@ object PhoneVisualCues {
         val bottom = (topEdge + (y1 - y0) * scale).toInt().coerceIn(0, gray.rows())
         return match(gray, name, SuperReadinessPolicy.Bounds(left, top, right, bottom))
     }
-    private fun match(gray: Mat, name: String, bounds: SuperReadinessPolicy.Bounds): Match? {
-        val t = template(name, gray.cols(), gray.rows()) ?: return null
+    private fun match(gray: Mat, name: String, bounds: SuperReadinessPolicy.Bounds, factor: Double = 1.0): Match? {
+        val t = template(name, gray.cols(), gray.rows(), factor) ?: return null
         val (left, top, right, bottom) = bounds
         if (right-left < t.cols() || bottom-top < t.rows()) return null
         val crop = Mat(gray, Rect(left,top,right-left,bottom-top)); val scores = Mat()
@@ -61,14 +61,40 @@ object PhoneVisualCues {
             if (!m.maxVal.isFinite()) null else Match(m.maxVal,left+m.maxLoc.x+t.cols()/2.0,top+m.maxLoc.y+t.rows()/2.0)
         } finally { scores.release(); crop.release() }
     }
+    private fun matchRgb(image: Mat, name: String, bounds: SuperReadinessPolicy.Bounds): Match? {
+        val t = template(name, image.cols(), image.rows()) ?: return null
+        val (left, top, right, bottom) = bounds
+        if (right-left < t.cols() || bottom-top < t.rows()) return null
+        val crop = Mat(image, Rect(left, top, right-left, bottom-top)); val gray = Mat(); val scores = Mat()
+        return try {
+            // Grayscale conversion is pixelwise, so converting only the searched ROI is exactly the
+            // same evidence as converting the whole frame while avoiding that cost on lobby/unknown.
+            Imgproc.cvtColor(crop, gray, Imgproc.COLOR_RGB2GRAY)
+            Imgproc.matchTemplate(gray, t, scores, Imgproc.TM_CCOEFF_NORMED)
+            val m = Core.minMaxLoc(scores)
+            if (!m.maxVal.isFinite()) null else Match(m.maxVal, left+m.maxLoc.x+t.cols()/2.0, top+m.maxLoc.y+t.rows()/2.0)
+        } finally { scores.release(); gray.release(); crop.release() }
+    }
+    private fun matchRgb(image: Mat, name: String, x0: Double, y0: Double, x1: Double, y1: Double): Match? {
+        val scale = com.pyla.ai.capture.UiLayout.unit(image.cols(), image.rows(), 720.0)
+        val left = (x0 * scale).toInt().coerceIn(0, image.cols())
+        val right = (x1 * scale).toInt().coerceIn(0, image.cols())
+        val topEdge = com.pyla.ai.capture.UiLayout.top(y0, y1 - y0, image.cols(), image.rows(), 720.0)
+        val top = topEdge.toInt().coerceIn(0, image.rows())
+        val bottom = (topEdge + (y1 - y0) * scale).toInt().coerceIn(0, image.rows())
+        return matchRgb(image, name, SuperReadinessPolicy.Bounds(left, top, right, bottom))
+    }
     @Synchronized fun superReady(image: Mat, policy: SuperReadinessPolicy? = SuperReadinessPolicy.defaults()): SuperPoint? {
         if (image.empty() || image.channels()!=3) return null
         val bounds = policy?.searchBounds(image.cols(), image.rows()) ?: return null
         val gray=Mat(); Imgproc.cvtColor(image,gray,Imgproc.COLOR_RGB2GRAY)
         val s=com.pyla.ai.capture.UiLayout.unit(image.cols(), image.rows(), 720.0)
         val m=try {
-            listOf("super_ready_skull", "super_ready_skull_active", "super_ready_skull_pulse")
-                .mapNotNull { match(gray,it,bounds) }.maxByOrNull { it.score }
+            val names = listOf("super_ready_skull", "super_ready_skull_active", "super_ready_skull_pulse")
+            SuperReadinessPolicy.skullScales.firstNotNullOfOrNull { factor ->
+                names.mapNotNull { match(gray, it, bounds, factor) }.maxByOrNull { it.score }
+                    ?.takeIf { it.score > 0.90 }
+            }
         } finally { gray.release() }
         if (m==null || m.score<=0.90) return null
         val radius=44.0*s;val x0=(m.x-radius).toInt();val y0=(m.y-radius).toInt();val x1=(m.x+radius).toInt();val y1=(m.y+radius).toInt()
@@ -88,19 +114,26 @@ object PhoneVisualCues {
         capturedAtMs: Long = nowMs,
     ): Boolean {
         if (image.empty() || image.channels()!=3) return false
-        val gray=Mat();Imgproc.cvtColor(image,gray,Imgproc.COLOR_RGB2GRAY)
         val s=com.pyla.ai.capture.UiLayout.unit(image.cols(), image.rows(), 720.0);val center=image.cols()/s/2.0
-        return try {
-            val header=match(gray,"chaos_daily_wins",0.0,0.0,600.0,140.0)?.score ?: 0.0
-            val face=if(header>0.90) listOf("rare","super_rare","epic").maxOf { match(gray,"chaos_face_$it",center-280.0,220.0,center+300.0,600.0)?.score ?: 0.0 } else 0.0
+        return run {
+            val header=matchRgb(image,"chaos_daily_wins",0.0,0.0,600.0,140.0)?.score ?: 0.0
+            var face=0.0
+            if(header>0.90) {
+                for(n in listOf("rare","super_rare","epic")) {
+                    val score=matchRgb(image,"chaos_face_$n",center-280.0,220.0,center+300.0,600.0)?.score ?: 0.0
+                    if(score>face) face=score
+                    // The face is a boolean OR over the three variants; stop at the first pass.
+                    if(face>0.86) break
+                }
+            }
             // Unbound read-only classifiers may identify artwork, but cannot create a chain.
             if(header>0.90 && face>0.86) chaosGeneration == null || chaosGate.arm(chaosGeneration, nowMs, size(image), capturedAtMs)
             else if(chaosGeneration != null && chaosGate.continues(chaosGeneration, nowMs, size(image), capturedAtMs)) {
-                val title=match(gray,"chaos_reward_coins_title",center-330.0,30.0,center+340.0,210.0)?.score ?: 0.0
-                val coin=match(gray,"chaos_reward_coin_icon",center-260.0,330.0,center+160.0,600.0)?.score ?: 0.0
+                val title=matchRgb(image,"chaos_reward_coins_title",center-330.0,30.0,center+340.0,210.0)?.score ?: 0.0
+                val coin=if(title>0.90) matchRgb(image,"chaos_reward_coin_icon",center-260.0,330.0,center+160.0,600.0)?.score ?: 0.0 else 0.0
                 (title>0.90 && coin>0.90) || isRewardReveal(image)
             } else false
-        } finally { gray.release() }
+        }
     }
 
     /**
@@ -158,6 +191,18 @@ object PhoneVisualCues {
             }
             matching.toDouble() / total >= REWARD_REVEAL_BAND_FRACTION
         } catch (_: Exception) { false } finally { hsvStrips.forEach { it.release() } }
+    }
+
+    internal fun isBlingReveal(image: Mat): Boolean {
+        if (image.empty() || image.cols() < 320 || image.rows() < 180 ||
+            kotlin.math.abs(image.cols().toDouble() / image.rows() - 16.0 / 9) > 0.02) return false
+        val small = Mat(); val hsv = Mat()
+        return try {
+            Imgproc.resize(image, small, Size(160.0, 90.0), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.cvtColor(small, hsv, Imgproc.COLOR_RGB2HSV)
+            val bytes = ByteArray(160 * 90 * 3)
+            hsv.get(0, 0, bytes) == bytes.size && BlingReveal.matches(bytes)
+        } catch (_: Exception) { false } finally { small.release(); hsv.release() }
     }
 
     private const val REWARD_REVEAL_BAND_FRACTION = 0.95

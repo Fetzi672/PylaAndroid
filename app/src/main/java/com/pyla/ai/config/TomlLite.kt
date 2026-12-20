@@ -71,7 +71,23 @@ class TomlLite(private val root: Map<String, Any?>) {
         return cur
     }
 
+    /** Supply only absent factory keys in memory; never rewrite retained TOML. */
+    internal fun withRewardRegions(): TomlLite {
+        val current = root["template_matching"] as? Map<*, *> ?: return this
+        val merged = root.toMutableMap()
+        merged["template_matching"] = rewardRegions + current.entries.associate { it.key.toString() to it.value }
+        return TomlLite(merged)
+    }
+
     companion object {
+        private val rewardRegions = mapOf(
+            "daily_wins" to listOf(0, 0, 360, 110),
+            "buffie_machine" to listOf(160, 850, 200, 220),
+            "buffie" to listOf(780, 335, 230, 190),
+            "buffie_claw" to listOf(860, 0, 300, 720),
+            "buffie_tap_to_open" to listOf(740, 940, 440, 135),
+            "present_tree_star" to listOf(380, 0, 380, 300),
+        )
         fun parse(file: File): TomlLite {
             if (!file.exists()) {
                 android.util.Log.w("PylaToml", "Config file missing, using defaults: ${file.absolutePath}")

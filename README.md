@@ -13,9 +13,9 @@
   <a href="#build-from-source">Build</a>
 </p>
 
-PylaAndroid is a Kotlin port of **PylaAI**. It reads the game screen on your device and uses Android accessibility gestures to move, aim and attack. Set up your playstyle and brawler queue in the app, then use the floating menu to pause, resume or stop a session.
+PylaAndroid is a Kotlin port of **PylaAI**. It reads the game screen on your device and uses Android accessibility gestures to move, aim and attack. Set up your playstyle and brawler queue in the app, then pause or record clips from the floating menu.
 
-> **Current status · v4.1.1** — Supervise every session. Movement and brawler selection can be unreliable. After a reward, the bot may keep tapping unfamiliar screens for up to 45 seconds. [Known issues](docs/KNOWN_ISSUES.md)
+> **Current status · v4.2.0** — Keep an eye on each session. Five consecutive rounds completed with auto-pick off, but automatic selection can still fail before the first match. [Test results](#device-testing)
 
 ## Quick start
 
@@ -42,9 +42,10 @@ Tap **Overlay** on **Home** and allow PylaAndroid to display over other apps. Op
 | :--- | :--- |
 | **Start** | Starts a session and requests screen capture if needed. |
 | **Pause / Resume** | Suspends or resumes bot input. |
-| **Stop** | Ends the session and stops screen capture. |
+| **Stop** | Ends the session and stops recording. |
+| **Record / End REC** | Starts or finishes a silent MP4 while the game is in the foreground. |
 
-**Screen capture is for live recognition.** PylaAndroid processes frames on your device. It does not save a video of the session or upload your screen.
+**Screen capture and recording are separate.** Live capture is required for recognition. Saving a video is optional and starts only when you tap **Record**. Find clips in `Movies/Pyla` on Android 10 or later, or in the app’s own Movies folder on Android 8–9. Review clips before sharing: anything visible on screen may appear in the video.
 
 ## Playstyles
 
@@ -56,14 +57,16 @@ Choose a bundled playstyle or create your own with the [offline playstyle builde
 
 Writing a script with an AI assistant? Start with the [playstyle authoring guide](tools/playstyle-builder/AGENTS.md).
 
-## Device compatibility
+## Device testing
 
-Testing has covered a Galaxy S26 Ultra and a cloud Android 13 device configured for 16:9, 20:9 and 4:3. Physical tablets and unfolded phones have not been tested. On a slow CPU, a recognition cycle can take 0.7–1.1 seconds, delaying movement and attacks.
+**Development build · Android 13 cloud device** — Round 4 required an inactivity reconnect. With auto-pick disabled, rounds 5–9 finished without another disconnect, and round 10 started automatically. That sequence covered **8 min 45 s**, not a 30-minute endurance test. It did not verify every ability or the new MP4 recorder. Two separate auto-pick attempts stopped before play because the app could not confirm the selection.
+
+[Device test summary](docs/VMOS_ACCEPTANCE.md) · [Known issues](docs/KNOWN_ISSUES.md)
 
 <details>
-<summary><strong>Can I use an emulator?</strong></summary>
+<summary><strong>Which screens and devices have been tried?</strong></summary>
 
-Yes, if the Android image supports one of the packaged architectures and lets you enable accessibility gestures and screen capture. If you use the floating menu, also allow the app to display over other apps.
+Across development builds, testing included a Galaxy S26 Ultra and a cloud Android 13 device configured for 16:9, 20:9 and 4:3. A simulated 4:3 layout does not establish support for physical tablets or unfolded phones. On a slow CPU, a recognition cycle can take 0.7–1.1 seconds, delaying movement and attacks.
 
 </details>
 
@@ -85,10 +88,10 @@ Use **JDK 17** and the **Android SDK (API 34)**. From a clean checkout, run the 
 ./gradlew :app:assembleDebug
 ```
 
-The debug APK is in `app/build/outputs/apk/debug/`. Its debug signature cannot update an owner-signed release. For signed releases, see the [verification guide](VERIFY.md).
+The debug APK is in `app/build/outputs/apk/debug/`. Its debug signature cannot update an owner-signed release. See the [integration notes](docs/PYLA_0823.md) for the on-device models and recognition checks.
 
 ## Credits and license
 
-PylaAndroid is based on **PylaAI** by **AngelFire** and **iyordanov**. The Android port adapts their models, playstyles and logic for on-device use. PylaAI-derived material is licensed under [CC BY-NC 4.0](licenses/CC-BY-NC-4.0.txt). See [NOTICE](NOTICE) for attribution and details of the Android adaptations.
+PylaAndroid is based on **PylaAI** by **AngelFire** and **iyordanov**. The Android port adapts their models, playstyles and logic for on-device use. PylaAI-derived material is licensed under [CC BY-NC 4.0](licenses/CC-BY-NC-4.0.txt). See [NOTICE](NOTICE) for attribution and additional model license information.
 
 **Non-commercial only. PylaAndroid must never be sold.** See [LICENSE](LICENSE) for permissions and restrictions. This project is unofficial and is not endorsed by Supercell.

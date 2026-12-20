@@ -26,6 +26,16 @@ class FakeCalibrationStorage(private var value: String? = null) : AttackCalibrat
 
 class AttackCalibrationCoreTest {
 
+    @Test fun separateGameplayTicksCannotLearnFromAnExpiredFirstFrame() {
+        val (c, storage) = core()
+        fun tick(t: Long, now: Long) = c.observeTemplate(c.begin(w, h, g), point, t, now)
+        assertNull(tick(1000L, 2800L))
+        assertNull(tick(2900L, 4001L))
+        assertEquals(0, storage.writes)
+        assertNotNull(tick(4100L, 5600L))
+        assertEquals(1, storage.writes)
+    }
+
     private val w = 1080
     private val h = 2400
     private val g = 7L

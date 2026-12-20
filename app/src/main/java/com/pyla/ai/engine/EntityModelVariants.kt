@@ -3,32 +3,11 @@ package com.pyla.ai.engine
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.security.MessageDigest
 
-/**
- * Reduced-canvas variants of the bundled entity model.
- *
- * The factory model is a static 640x640 network, but a landscape game frame only fills a
- * 640x360 strip of that canvas: almost half of every inference is spent on grey padding. The
- * variants are derived from the *same weights* (shared through one ONNX external-data file) with
- * only the canvas-dependent shape/anchor constants regenerated, so the detections are those of
- * the factory model (measured box delta <= 0.5 px for 640x384) at a fraction of the cost.
- *
- * Only the untouched factory model is ever replaced by a variant: a user-supplied model keeps
- * running exactly as configured.
- */
+/** Dynamic inference tiers derived from the bundled Pose26 network. */
 object EntityModelVariants {
     private const val TAG = "PylaEntityModel"
-    private const val ASSET_DIR = "pyla/models/entity_variants"
-    private const val DIR = "models/entity_variants"
-    private const val WEIGHTS = "entity_weights.bin"
-    private const val MARKER = ".installed"
-
-    /** SHA-256 of the factory `mainInGameModel.onnx` the variants were derived from. */
-    const val FACTORY_SHA256 = "e9e2394ab3b65c92b88334a4ecc6675c054ee717c5fea9f35ad8f111ba13a9a4"
-
-    /** Asset generation: change whenever any shipped variant file changes. */
-    private const val GENERATION = "616da8a29ba765af-1"
+    const val FACTORY_SHA256 = "29cd9611b97cc9bcaee19f60c70e8f801b99271ca56e890cfd092de4bb94e683"
 
     data class Variant(val file: String, val width: Int, val height: Int)
 
@@ -41,6 +20,77 @@ object EntityModelVariants {
 
     /** Inference budget above which the next cheaper variant is tried. */
     const val BUDGET_MS = 180L
+
+    /** Samples in one tier decision window when every frame is still fast enough to admit. */
+    const val TIER_SAMPLES = 6
+
+    /**
+     * Same bound as [Play.MAX_EVIDENCE_FRAME_AGE_MS]: a frame whose inference alone took longer
+     * can never be admitted, so waiting for a full [TIER_SAMPLES] window would deadlock the first
+     * admission on a slow device. A single such sample downgrades immediately.
+     */
+    const val ADMISSION_LIMIT_MS = 3_000L
+
+    /**
+     * Pure tier decision over real inference samples. Never affects admission itself: it only
+     * decides whether a smaller canvas should be tried next. Any single recent inference slower
+     * than the admission freshness window triggers one bounded downgrade immediately; otherwise
+     * a full sample window uses its median against [budgetMs]. Missing/empty samples never switch.
+     */
+    fun collectTierCost(nextWidth: Int, visibleEntity: Boolean, costMs: Long): Boolean =
+        nextWidth != 448 || visibleEntity || costMs > 2 * ADMISSION_LIMIT_MS
+
+    fun liveDowngrade(samples: List<Long>, nextWidth: Int, player: Boolean): Boolean {
+        if (nextWidth == 448 && !player && samples.isNotEmpty() && samples.last() > ADMISSION_LIMIT_MS &&
+            samples.dropLast(1).none { it > ADMISSION_LIMIT_MS }) {
+            // A single loading spike is not proof of sustained overload. Never admit the
+            // slow capture. A second spike or an over-budget full median still downshifts.
+            return samples.size >= TIER_SAMPLES && samples.sorted()[samples.size / 2] > ADMISSION_LIMIT_MS / 2
+        }
+        // Preserve player detail on a tie only if the conventional median fits.
+        // Two fast outliers cannot outweigh a majority of over-budget observations.
+        if (nextWidth == 448 && player && samples.size == TIER_SAMPLES &&
+            samples.all { it in 0L..ADMISSION_LIMIT_MS }) {
+            val sorted = samples.sorted()
+            val mid = sorted.size / 2
+            return sorted[mid - 1] + sorted[mid] > ADMISSION_LIMIT_MS
+        }
+        return shouldDowngrade(samples, nextWidth = nextWidth)
+    }
+
+    fun shouldDowngrade(
+        samplesMs: List<Long>,
+        budgetMs: Long = BUDGET_MS,
+        admissionLimitMs: Long = ADMISSION_LIMIT_MS,
+        nextWidth: Int? = null,
+    ): Boolean {
+        if (samplesMs.isEmpty()) return false
+        if (samplesMs.last() > admissionLimitMs) return true
+        if (samplesMs.size < TIER_SAMPLES) return false
+        val sorted = samplesMs.sorted()
+        // Replay: 448 lost a player retained at 512. Spend up to half the freshness
+        // window on detail before trading it away; the hard deadline above still wins.
+        val target = if (nextWidth == 448) maxOf(budgetMs, admissionLimitMs / 2) else budgetMs
+        return sorted[sorted.size / 2] > target
+    }
+
+    /**
+     * Index of the initial candidate once a steady measurement is available. Before any
+     * measurement the most detailed fitting canvas stays first. A measurement over [budgetMs]
+     * starts one tier cheaper; one already past [admissionLimitMs] starts at the cheapest
+     * fitting canvas so the first gameplay frames can actually be admitted.
+     */
+    fun initialCandidateIndex(
+        candidates: List<Variant>,
+        measuredMs: Long?,
+        budgetMs: Long = BUDGET_MS,
+        admissionLimitMs: Long = ADMISSION_LIMIT_MS,
+    ): Int {
+        if (candidates.isEmpty()) return -1
+        if (measuredMs == null || measuredMs <= budgetMs) return 0
+        if (measuredMs > admissionLimitMs) return candidates.lastIndex
+        return minOf(1, candidates.lastIndex)
+    }
 
     /**
      * True when [Detect]'s own aspect-preserving fit of a [captureWidth] x [captureHeight] frame
@@ -59,54 +109,11 @@ object EntityModelVariants {
     fun candidates(captureWidth: Int, captureHeight: Int): List<Variant> =
         VARIANTS.filter { fits(it, captureWidth, captureHeight) }
 
-    /**
-     * Copies the variant files out of the APK once per [GENERATION]. Returns the directory, or
-     * `null` when anything is missing or failed: the caller then keeps the factory model.
-     */
+    /** Never mix a new graph with external weights from a previous installation. */
     fun install(context: Context, root: File): File? = try {
-        val dir = File(root, DIR)
-        val marker = File(dir, MARKER)
-        if (marker.isFile && marker.readText() == GENERATION &&
-            (VARIANTS.map { it.file } + WEIGHTS).all { File(dir, it).isFile }
-        ) {
-            dir
-        } else {
-            val staging = File(root, "$DIR.staging")
-            staging.deleteRecursively()
-            if (!staging.mkdirs()) throw IllegalStateException("staging unavailable")
-            for (name in VARIANTS.map { it.file } + WEIGHTS) {
-                context.assets.open("$ASSET_DIR/$name").use { input ->
-                    File(staging, name).outputStream().use { output ->
-                        input.copyTo(output)
-                        output.fd.sync()
-                    }
-                }
-            }
-            File(staging, MARKER).writeText(GENERATION)
-            dir.deleteRecursively()
-            dir.parentFile?.mkdirs()
-            if (!staging.renameTo(dir)) throw IllegalStateException("activation failed")
-            Log.i(TAG, "Installed entity model variants ($GENERATION)")
-            dir
-        }
-    } catch (t: Throwable) {
-        Log.w(TAG, "Entity model variants unavailable (${t.javaClass.simpleName}); using the factory model")
+        com.pyla.ai.config.V16Assets.variants(root) { context.assets.open("pyla/$it") }
+    } catch (e: Exception) {
+        Log.w(TAG, "Entity variants unavailable (${e.javaClass.simpleName}); using factory model")
         null
-    }
-
-    /** True only for the byte-identical factory model. Any read problem means "not factory". */
-    fun isFactoryModel(model: File): Boolean = try {
-        val digest = MessageDigest.getInstance("SHA-256")
-        model.inputStream().use { input ->
-            val buffer = ByteArray(1 shl 16)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        digest.digest().joinToString("") { "%02x".format(it) } == FACTORY_SHA256
-    } catch (_: Throwable) {
-        false
     }
 }

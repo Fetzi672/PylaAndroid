@@ -116,8 +116,8 @@ class WindowController(
     }
 
     /** Live gameplay authority also guards renewals, not just the initial joystick DOWN. */
-    fun moveGuarded(dx: Float, dy: Float, guard: () -> Boolean) {
-        val input = inputOrWarn("moveGuarded") ?: return
+    fun moveGuarded(dx: Float, dy: Float, guard: () -> Boolean): Boolean {
+        val input = inputOrWarn("moveGuarded") ?: run { releaseMovement(); return false }
         val allowed = try { guard() } catch (t: Exception) {
             DiagnosticLog.failure("window", "move_guarded", "authority_exception", t)
             false
@@ -126,7 +126,7 @@ class WindowController(
             PipelineTimingTelemetry.interruption(if (!allowed) "AUTHORITY_DENIED" else "NONFINITE")
             DiagnosticLog.failure("window", "move_guarded", if (!allowed) "authority_denied" else "nonfinite_coordinates")
             releaseMovement()
-            return
+            return false
         }
         // Strategy vectors are reference-space (1920x1080) offsets of at most one joystick radius;
         // InputService expects capture-space offsets. PlaystyleContract is the single conversion
@@ -149,27 +149,28 @@ class WindowController(
             PipelineTimingTelemetry.interruption("CONTRACT_REJECTED")
             DiagnosticLog.failure("window", "move_guarded", "contract_rejected_vector")
             releaseMovement()
-            return
+            return false
         }
         val sx = target.x.toFloat(); val sy = target.y.toFloat()
         if (!sx.isFinite() || !sy.isFinite()) {
             DiagnosticLog.failure("window", "move_guarded", "nonfinite_coordinates")
             releaseMovement()
-            return
+            return false
         }
         // Do not dedupe: even an unchanged direction must carry the current guard to the queue.
         lastJoystickX = sx; lastJoystickY = sy; areWeMoving = true
         DiagnosticLog.sample("window.joystick.requested", "x=$sx y=$sy guarded=true")
         PipelineTimingTelemetry.movementRequest()
         input.joystickMoveGuarded(sx, sy, guard)
+        return true // submitted to adapter; not an Android acknowledgement
     }
 
     fun releaseMovement() {
-        val input = InputService.get() ?: return
+        val input = InputService.get()
         if (areWeMoving) {
             PipelineTimingTelemetry.interruption("RELEASE_REQUEST")
             DiagnosticLog.event("window.joystick.release_requested", "last=($lastJoystickX, $lastJoystickY)")
-            input.releaseJoystick()
+            input?.releaseJoystick()
             areWeMoving = false
             lastJoystickX = null
             lastJoystickY = null
@@ -187,6 +188,14 @@ class WindowController(
         PylaLog.p(TAG, "releaseAndTap at ($x,$y) hold=${holdMs}ms")
         input.releaseJoystick()
         input.tapAt(x, y, holdMs)
+    }
+
+    fun guardedNavigationSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long, guard: () -> Boolean) {
+        val input = inputOrWarn("guardedNavigationSwipe") ?: return
+        if (!guard()) return
+        releaseMovement()
+        input.releaseJoystick()
+        input.navigationSwipeOnce(x1, y1, x2, y2, durationMs, guard)
     }
 
     /** New navigation actions must retain their capture/lifecycle authority through the queue. */

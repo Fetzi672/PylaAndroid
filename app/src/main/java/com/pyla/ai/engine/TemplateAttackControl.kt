@@ -77,6 +77,7 @@ internal data class TemplateControlResult(
 internal object TemplateAttackControl {
 
     /** Development calibration of the TEST build; above the offline prototype's 0.35. */
+    internal const val GRADIENT_CAP = 0.32
     internal const val THRESHOLD = 0.60f
     internal const val SCALE_COUNT = 21
     internal const val BASE_SCALE = 0.18
@@ -104,6 +105,9 @@ internal object TemplateAttackControl {
     internal fun currentBudgetNanos(): Long = budgetNanos
 
     internal fun resetBudgetForTesting() { budgetNanos = TIMEOUT_NANOS }
+
+    /** A scale below [THRESHOLD] cannot contribute a peak, so its local-maximum scan is skipped. */
+    internal fun requiresPeakScan(maxScore: Double): Boolean = maxScore >= THRESHOLD.toDouble()
 
     private const val MAX_FRAME_WIDTH = 960
     private const val MAX_FRAME_HEIGHT = 540
@@ -143,24 +147,14 @@ internal object TemplateAttackControl {
 
     /** Created lazily so merely referencing this object never touches JNI. */
     private val KERNEL3: Mat by lazy { Mat.ones(3, 3, CvType.CV_8U) }
-    private val bankLock = Any()
 
-    @Volatile
-    private var bankCache: List<Entry>? = null
+    // The compact quadrant search covers all 21 physical sizes. Require agreement
+    // with an independent full-frame legacy point or fine-resolution refinement.
+    private val standardBank by lazy { buildBank(false) }
+    private val compactBank by lazy { buildBank(true) }
+    internal fun calibrationScales(compact: Boolean) = if (compact) SCALES.map { it / 2 }.toDoubleArray() else SCALES
 
-    /** Bounded immutable template bank. Never contains frame pixels. */
-    private fun bank(): List<Entry> {
-        val cached = bankCache
-        if (cached != null) return cached
-        synchronized(bankLock) {
-            bankCache?.let { return it }
-            val built = buildBank()
-            bankCache = built
-            return built
-        }
-    }
-
-    private fun buildBank(): List<Entry> {
+    private fun buildBank(compact: Boolean): List<Entry> {
         val png = java.util.Base64.getDecoder().decode(AttackCrosshairTemplateData.PNG_BASE64)
         val bytes = MatOfByte(*png)
         val decoded = Mat()
@@ -172,7 +166,7 @@ internal object TemplateAttackControl {
             }
             require(!decoded.empty()) { "attack crosshair template failed to decode" }
             decoded.convertTo(base, CvType.CV_32F, 1.0 / 255.0)
-            for (scale in SCALES) {
+            for (scale in calibrationScales(compact)) {
                 val scaled = Mat()
                 val ones = Mat()
                 val invert = Mat()
@@ -248,24 +242,48 @@ internal object TemplateAttackControl {
      * input or an OpenCV runtime failure: those yield [TemplateControlStatus.ERROR], which the
      * caller must treat as uncertainty.
      */
-    fun detect(image: Mat): TemplateControlResult {
+    fun detect(image: Mat): TemplateControlResult = detect(image, null)
+
+    fun detect(image: Mat, lanes: MenuLanes?, corroborated: Boolean = false): TemplateControlResult {
         val start = System.nanoTime()
         return try {
             val budget = budgetNanos
-            val first = recognize(image, start, budget)
-            // A time exhaustion has just widened the budget: use it on this same frame once, so
-            // a slow device does not lose a whole gameplay loop per widening step.
-            if (first.status == TemplateControlStatus.EXHAUSTED && budgetNanos > budget &&
-                !Thread.currentThread().isInterrupted) {
-                val second = recognize(image, System.nanoTime(), budgetNanos)
-                second.copy(nanos = System.nanoTime() - start)
-            } else first
+            // Escalation applies only to the next fresh admitted capture. An exhausted
+            // search is uncertainty, never a partial point or a second full-frame stall.
+            val compact = lanes != null && image.cols() >= MAX_FRAME_WIDTH && image.rows() >= MAX_FRAME_HEIGHT
+            val coarse = recognize(image, start, budget, lanes, compact)
+            val hint = coarse.candidate
+            if (hint == null || !needsRefinement(compact, corroborated, coarse)) coarse
+            else {
+                // No legacy control: require independent resolution agreement on this very
+                // capture. No second quadrant search, and no retry on timeout or ambiguity.
+                val fine = recognize(image, start, budget, lanes, false, hint)
+                if (fine.status == TemplateControlStatus.SINGLE &&
+                    (fine.candidate == null || !samePeak(hint, fine.candidate))) {
+                    fine.copy(status = TemplateControlStatus.AMBIGUOUS, candidate = null)
+                } else fine
+            }
         } catch (_: Exception) {
             TemplateControlResult(status = TemplateControlStatus.ERROR, nanos = System.nanoTime() - start)
         }
     }
 
-    private fun recognize(image: Mat, start: Long, budget: Long): TemplateControlResult {
+    internal fun needsRefinement(compact: Boolean, corroborated: Boolean, result: TemplateControlResult) =
+        compact && !corroborated && result.status == TemplateControlStatus.SINGLE && result.candidates == 1 &&
+            result.candidate?.usable == true
+
+    internal fun refinementRegion(w: Int, h: Int, norm: Double, hint: TemplateControlCandidate): Rect? {
+        if (!hint.usable || !norm.isFinite() || norm <= 0.0) return null
+        val q = lowerRightSearchRegion(w, h)
+        val cx = hint.x * norm; val cy = hint.y * norm
+        if (cx < q.x || cy < q.y || cx >= w || cy >= h) return null
+        val pad = (hint.radius * norm * 1.25).roundToInt() + 4
+        val l = max(q.x, cx.roundToInt() - pad); val t = max(q.y, cy.roundToInt() - pad)
+        return Rect(l, t, min(w, cx.roundToInt() + pad) - l, min(h, cy.roundToInt() + pad) - t)
+    }
+
+    private fun recognize(image: Mat, start: Long, budget: Long, lanes: MenuLanes?, compact: Boolean,
+                          hint: TemplateControlCandidate? = null): TemplateControlResult {
         if (image.empty() || image.channels() != 3 || image.depth() != CvType.CV_8U) {
             return TemplateControlResult(status = TemplateControlStatus.ERROR, nanos = System.nanoTime() - start)
         }
@@ -288,8 +306,11 @@ internal object TemplateAttackControl {
         var searchY: Mat? = null
         var searchEnergy: Mat? = null
         try {
-            Imgproc.cvtColor(image, gray, Imgproc.COLOR_RGB2GRAY)
-            val norm = min(1.0, min(MAX_FRAME_WIDTH.toDouble() / width, MAX_FRAME_HEIGHT.toDouble() / height))
+            // The engine Mat is RGB. Green terrain underneath the translucent red
+            // joystick dominates luminance but contributes little to the red plane.
+            if (lanes != null) Core.extractChannel(image, gray, 0)
+            else Imgproc.cvtColor(image, gray, Imgproc.COLOR_RGB2GRAY)
+            val norm = min(1.0, min(MAX_FRAME_WIDTH.toDouble() / width, MAX_FRAME_HEIGHT.toDouble() / height)) / if (compact) 2.0 else 1.0
             val source: Mat
             if (norm < 1.0) {
                 val resized = Mat()
@@ -307,6 +328,16 @@ internal object TemplateAttackControl {
             Imgproc.GaussianBlur(normalizedF, blurred, Size(0.0, 0.0), GAUSSIAN_SIGMA)
             Imgproc.Sobel(blurred, gx, CvType.CV_32F, 1, 0, 3)
             Imgproc.Sobel(blurred, gy, CvType.CV_32F, 0, 1, 3)
+            if (lanes != null) {
+                // Huber-style vector clipping: preserve gradient direction and never
+                // amplify a weak gradient. Recompute energy after clipping below.
+                val divisor = sqX
+                Core.magnitude(gx, gy, divisor)
+                Core.multiply(divisor, Scalar(1.0 / GRADIENT_CAP), divisor)
+                Core.max(divisor, Scalar(1.0), divisor)
+                Core.divide(gx, divisor, gx)
+                Core.divide(gy, divisor, gy)
+            }
             Core.multiply(gx, gx, sqX)
             Core.multiply(gy, gy, sqY)
             Core.add(sqX, sqY, ge)
@@ -314,7 +345,9 @@ internal object TemplateAttackControl {
 
             // Compute derivatives before cropping, preserving the previous gradient boundary
             // semantics. Only the expensive correlations search this user-authorized quadrant.
-            val region = lowerRightSearchRegion(gx.cols(), gx.rows())
+            val region = if (hint == null) lowerRightSearchRegion(gx.cols(), gx.rows())
+                else refinementRegion(gx.cols(), gx.rows(), norm, hint)
+                    ?: return TemplateControlResult(status = TemplateControlStatus.ERROR, nanos = System.nanoTime() - start)
             val regionX = gx.submat(region)
             searchX = regionX
             val regionY = gy.submat(region)
@@ -322,89 +355,18 @@ internal object TemplateAttackControl {
             val regionEnergy = ge.submat(region)
             searchEnergy = regionEnergy
 
-            val entries = bank()
+            val entries = if (compact) compactBank else standardBank
+            val owner = Thread.currentThread()
+            fun scan(part: List<Entry>) = scanScales(part, regionX, regionY, regionEnergy,
+                region, norm, maxGe, start, budget, owner)
+            val parts = lanes?.banks(entries, ::scan) ?: listOf(scan(entries))
+            // Nothing is selected in a worker. All scales share the same deadline and
+            // peak cap, including rivals on either side of a partition boundary.
             val raw = ArrayList<TemplateControlCandidate>(CANDIDATE_CAP)
-            var peak = 0f
-            var overflow = false
-            var timedOut = false
-
-            for (entry in entries) {
-                if (Thread.currentThread().isInterrupted || System.nanoTime() - start > budget) { timedOut = true; break }
-                if (entry.tx.rows() > regionX.rows() || entry.tx.cols() > regionX.cols()) continue
-
-                val n1 = Mat()
-                val n2 = Mat()
-                val num = Mat()
-                val den = Mat()
-                val score = Mat()
-                val dilated = Mat()
-                val denominator = Mat()
-                val energyValid = Mat()
-                val absScore = Mat()
-                val rangeValid = Mat()
-                val valid = Mat()
-                val invalid = Mat()
-                val aboveThreshold = Mat()
-                val localMaximum = Mat()
-                val peaks = Mat()
-                val locations = Mat()
-                try {
-                    Imgproc.matchTemplate(regionX, entry.tx, n1, Imgproc.TM_CCORR)
-                    Imgproc.matchTemplate(regionY, entry.ty, n2, Imgproc.TM_CCORR)
-                    Core.add(n1, n2, num)
-                    Imgproc.matchTemplate(regionEnergy, entry.mask, den, Imgproc.TM_CCORR)
-                    // Keep dense arithmetic in OpenCV; crossing JNI for every row and doing
-                    // millions of scalar JVM square roots exhausted the unchanged400ms budget.
-                    val floor = max(1e-6, 8.0 * EPS_F32 * maxGe * entry.maskSum)
-                    Core.compare(den, Scalar(floor), energyValid, Core.CMP_GT)
-                    Core.multiply(den, Scalar(max(entry.energy, 1e-12)), denominator)
-                    Core.max(denominator, Scalar(1e-12), denominator)
-                    Core.sqrt(denominator, denominator)
-                    Core.divide(num, denominator, score)
-                    Core.patchNaNs(score, -1.0)
-                    Core.absdiff(score, Scalar(0.0), absScore)
-                    Core.compare(absScore, Scalar(SCORE_SLACK.toDouble()), rangeValid, Core.CMP_LE)
-                    Core.bitwise_and(energyValid, rangeValid, valid)
-                    Core.bitwise_not(valid, invalid)
-                    score.setTo(Scalar(-1.0), invalid)
-                    Core.max(score, Scalar(-1.0), score)
-                    Core.min(score, Scalar(1.0), score)
-                    val extremum = Core.minMaxLoc(score)
-                    if (extremum.maxVal.isFinite() && extremum.maxVal.toFloat() > peak) {
-                        peak = extremum.maxVal.toFloat()
-                    }
-                    Imgproc.dilate(score, dilated, KERNEL3)
-                    Core.compare(score, Scalar(THRESHOLD.toDouble()), aboveThreshold, Core.CMP_GE)
-                    Core.compare(score, dilated, localMaximum, Core.CMP_GE)
-                    Core.bitwise_and(aboveThreshold, localMaximum, peaks)
-                    Core.findNonZero(peaks, locations)
-                    val count = locations.rows()
-                    if (raw.size.toLong() + count.toLong() > RAW_PEAK_CAP.toLong()) {
-                        overflow = true
-                        break
-                    }
-                    if (count > 0) {
-                        val coordinates = IntArray(count * 2)
-                        locations.get(0, 0, coordinates)
-                        val value = FloatArray(1)
-                        for (index in 0 until count) {
-                            val col = coordinates[index * 2]
-                            val row = coordinates[index * 2 + 1]
-                            score.get(row, col, value)
-                            raw.add(TemplateControlCandidate(
-                                x = ((region.x + col + TEMPLATE_CENTER_X * entry.scale) / norm).toFloat(),
-                                y = ((region.y + row + TEMPLATE_CENTER_Y * entry.scale) / norm).toFloat(),
-                                radius = (TEMPLATE_RADIUS * entry.scale / norm).toFloat(),
-                                score = value[0],
-                            ))
-                        }
-                    }
-                } finally {
-                    release(n1, n2, num, den, score, dilated, denominator, energyValid, absScore,
-                        rangeValid, valid, invalid, aboveThreshold, localMaximum, peaks, locations)
-                }
-            }
-
+            val timedOut = parts.any { it.timedOut }
+            val overflow = parts.any { it.overflow } || parts.sumOf { it.raw.size } > RAW_PEAK_CAP
+            val peak = parts.maxOf { it.peak }
+            if (!overflow) parts.forEach { raw.addAll(it.raw) }
             val nanos = System.nanoTime() - start
             if (timedOut || overflow || Thread.currentThread().isInterrupted || nanos > budget) {
                 // Only a genuine time exhaustion widens the next attempt; an interrupt (STOP)
@@ -459,8 +421,106 @@ internal object TemplateAttackControl {
         }
     }
 
+    private class Scan(val raw: List<TemplateControlCandidate>, val peak: Float,
+                       val overflow: Boolean, val timedOut: Boolean)
+
+    private fun scanScales(entries: List<Entry>, regionX: Mat, regionY: Mat, regionEnergy: Mat,
+                           region: Rect, norm: Double, maxGe: Double, start: Long, budget: Long,
+                           owner: Thread): Scan {
+        // Private scratch per reader; the derivatives and bank are immutable until join.
+        val n1 = Mat()
+        val n2 = Mat()
+        val den = Mat()
+        val score = Mat()
+        val dilated = Mat()
+        val energyValid = Mat()
+        val rangeValid = Mat()
+        val valid = Mat()
+        val aboveThreshold = Mat()
+        val localMaximum = Mat()
+        val peaks = Mat()
+        val locations = Mat()
+        try {
+            val raw = ArrayList<TemplateControlCandidate>(CANDIDATE_CAP)
+            var peak = 0f
+            var overflow = false
+            var timedOut = false
+
+            for (entry in entries) {
+                if (owner.isInterrupted || Thread.currentThread().isInterrupted || System.nanoTime() - start > budget) { timedOut = true; break }
+                if (entry.tx.rows() > regionX.rows() || entry.tx.cols() > regionX.cols()) continue
+
+                Imgproc.matchTemplate(regionX, entry.tx, n1, Imgproc.TM_CCORR)
+                Imgproc.matchTemplate(regionY, entry.ty, n2, Imgproc.TM_CCORR)
+                Core.add(n1, n2, n1)
+                Imgproc.matchTemplate(regionEnergy, entry.mask, den, Imgproc.TM_CCORR)
+                // Keep dense arithmetic in OpenCV; crossing JNI for every row and doing
+                // millions of scalar JVM square roots exhausted the unchanged 400ms budget.
+                val floor = max(1e-6, 8.0 * EPS_F32 * maxGe * entry.maskSum)
+                Core.compare(den, Scalar(floor), energyValid, Core.CMP_GT)
+                Core.multiply(den, Scalar(max(entry.energy, 1e-12)), den)
+                Core.max(den, Scalar(1e-12), den)
+                Core.sqrt(den, den)
+                Core.divide(n1, den, score)
+                Core.patchNaNs(score, -1.0)
+                // |score| <= SCORE_SLACK is identical to inRange for the finite, NaN-patched
+                // values here, without an intermediate absolute-difference map.
+                Core.inRange(
+                    score,
+                    Scalar(-SCORE_SLACK.toDouble()),
+                    Scalar(SCORE_SLACK.toDouble()),
+                    rangeValid,
+                )
+                Core.bitwise_and(energyValid, rangeValid, valid)
+                Core.bitwise_not(valid, valid)
+                score.setTo(Scalar(-1.0), valid)
+                Core.max(score, Scalar(-1.0), score)
+                Core.min(score, Scalar(1.0), score)
+                val extremum = Core.minMaxLoc(score)
+                if (extremum.maxVal.isFinite() && extremum.maxVal.toFloat() > peak) {
+                    peak = extremum.maxVal.toFloat()
+                }
+                // No pixel can pass `score >= THRESHOLD` when the maximum is below it, so the
+                // local-maximum and non-zero scans are a no-op for this scale.
+                if (requiresPeakScan(extremum.maxVal)) {
+                    Imgproc.dilate(score, dilated, KERNEL3)
+                    Core.compare(score, Scalar(THRESHOLD.toDouble()), aboveThreshold, Core.CMP_GE)
+                    Core.compare(score, dilated, localMaximum, Core.CMP_GE)
+                    Core.bitwise_and(aboveThreshold, localMaximum, peaks)
+                    Core.findNonZero(peaks, locations)
+                    val count = locations.rows()
+                    if (raw.size.toLong() + count.toLong() > RAW_PEAK_CAP.toLong()) {
+                        overflow = true
+                        break
+                    }
+                    if (count > 0) {
+                        val coordinates = IntArray(count * 2)
+                        locations.get(0, 0, coordinates)
+                        val value = FloatArray(1)
+                        for (index in 0 until count) {
+                            val col = coordinates[index * 2]
+                            val row = coordinates[index * 2 + 1]
+                            score.get(row, col, value)
+                            raw.add(TemplateControlCandidate(
+                                x = ((region.x + col + TEMPLATE_CENTER_X * entry.scale) / norm).toFloat(),
+                                y = ((region.y + row + TEMPLATE_CENTER_Y * entry.scale) / norm).toFloat(),
+                                radius = (TEMPLATE_RADIUS * entry.scale / norm).toFloat(),
+                                score = value[0],
+                            ))
+                        }
+                    }
+                }
+            }
+
+            return Scan(raw, peak, overflow, timedOut)
+        } finally {
+            release(n1, n2, den, score, dilated, energyValid, rangeValid, valid,
+                aboveThreshold, localMaximum, peaks, locations)
+        }
+    }
+
     /** Prototype de-duplication: near in position AND compatible in estimated radius. */
-    private fun samePeak(a: TemplateControlCandidate, b: TemplateControlCandidate): Boolean =
+    internal fun samePeak(a: TemplateControlCandidate, b: TemplateControlCandidate): Boolean =
         hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()) <= max(2.0, min(a.radius, b.radius) * 0.20) &&
             max(a.radius, b.radius) <= min(a.radius, b.radius) * 1.25f
 

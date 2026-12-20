@@ -6,6 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SuperReadinessPolicyTest {
+    @Test fun superFallbackIsRestrictedToMeasuredSkullScale() {
+        val scales = SuperReadinessPolicy.skullScales
+        assertEquals(listOf(1.0, 1.05), scales)
+        assertEquals(listOf(37, 39), scales.map { kotlin.math.round(it * 42 * 640 / 720).toInt() })
+        val source = File("src/main/java/com/pyla/ai/engine/PhoneVisualCues.kt").readText()
+        assertTrue(source.contains("SuperReadinessPolicy.skullScales"))
+        assertTrue(source.contains("m.score<=0.90"))
+        assertTrue(source.contains("policy.acceptsYellow("))
+    }
+
     private val factory = listOf(1460, 830, 1560, 930)
     private fun policy(value: Any? = 1800.0, region: Any? = factory) =
         requireNotNull(SuperReadinessPolicy.fromLegacy(value, region))

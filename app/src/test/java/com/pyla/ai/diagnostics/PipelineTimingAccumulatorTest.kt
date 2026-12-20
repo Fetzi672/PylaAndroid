@@ -288,6 +288,38 @@ class PipelineTimingAccumulatorTest {
     }
 
     @Test
+    fun concurrentSamplesCannotReverseMonotonicWindowOrder() {
+        val firstRead = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val nextRead = AtomicLong()
+        val acc = PipelineTimingAccumulator({
+            val ticket = nextRead.incrementAndGet()
+            if (ticket == 1L) {
+                firstRead.countDown()
+                resume.await(5, TimeUnit.SECONDS)
+                1L
+            } else 6000L + ticket
+        }, { _, _ -> })
+        val first = thread { acc.record(Stage.LOOP_TOTAL, 1) }
+        assertTrue(firstRead.await(3, TimeUnit.SECONDS))
+        val second = thread { acc.record(Stage.LOOP_TOTAL, 2) }
+        try {
+            // Let the competing writer either finish or reach the accumulator monitor.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (second.isAlive && second.state != Thread.State.BLOCKED && System.nanoTime() < deadline)
+                Thread.yield()
+            assertTrue(!second.isAlive || second.state == Thread.State.BLOCKED)
+        } finally {
+            resume.countDown()
+            first.join(3000); second.join(3000)
+        }
+        assertFalse(first.isAlive || second.isAlive)
+        acc.record(Stage.LOOP_TOTAL, 3)
+        assertEquals(3L, acc.totalCount(Stage.LOOP_TOTAL))
+        assertEquals(1, acc.sampleCount(Stage.LOOP_TOTAL))
+    }
+
+    @Test
     fun concurrentRecordingStaysBounded() {
         val clock = AtomicLong(0)
         val details: MutableList<String> = Collections.synchronizedList(ArrayList())

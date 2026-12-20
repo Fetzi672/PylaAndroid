@@ -3,6 +3,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoScreenStateCuesTest {
+    @Test fun lazyProbesMatchEveryEagerClassificationIncludingConflicts() {
+        val keys = VideoScreenStateCues.regions.keys.toList()
+        for (mask in 0 until (1 shl keys.size)) {
+            val observed = keys.filterIndexed { i, _ -> mask and (1 shl i) != 0 }.toSet()
+            val seen = mutableSetOf<String>()
+            val verdict = VideoScreenStateCues.probe { key ->
+                assertTrue(key in keys && seen.add(key))
+                key in observed
+            }
+            assertEquals(VideoScreenStateCues.classify(observed), verdict)
+            if (mask == 0) assertEquals(5, seen.size)
+        }
+    }
+
     private fun state(vararg s:String)=VideoScreenStateCues.classify(s.toSet())
     @Test fun noCueOrSingleCueCannotAuthorizeAScreen(){
         assertNull(state())

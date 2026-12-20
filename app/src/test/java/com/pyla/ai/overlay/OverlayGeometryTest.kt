@@ -100,7 +100,7 @@ class OverlayGeometryTest {
     @Test fun controlsStackInwardAndDoNotOverlapBubbleOnRight() {
         val rects = OverlayGeometry.controlRects(DockSide.RIGHT, phone, metrics, 0.5f)
         val bubble = OverlayGeometry.bubbleRect(DockSide.RIGHT, phone, metrics, 0.5f, 1f)
-        assertEquals(3, rects.size)
+        assertEquals(4, rects.size)
         // Inward means each control is left of the bubble.
         rects.forEach { assertTrue(it.right <= bubble.left) }
         // Vertical order Start(top), Pause(middle), Stop(bottom), evenly spaced.
@@ -133,9 +133,10 @@ class OverlayGeometryTest {
         val rects = OverlayGeometry.controlRects(DockSide.RIGHT, short, metrics, 1f)
         val band = OverlayGeometry.usableVerticalRange(short, metrics)
         // Reserving the 68dp HUD band leaves only a 76px band on this fixture, far less than the
-        // 440px control column. The three controls must compress into the band rather than stack as
+        // 594px control column. The four controls must compress into the band rather than stack as
         // identical, half-off-screen windows.
-        assertTrue(band.height < metrics.controlSizePx * 3 + metrics.controlGapPx * 2)
+        assertTrue(band.height < metrics.controlSizePx * 4 + metrics.controlGapPx * 3)
+        assertEquals(4, rects.size)
         rects.forEach {
             assertTrue(it.top >= band.top)
             assertTrue(it.bottom <= band.bottom)
@@ -153,11 +154,12 @@ class OverlayGeometryTest {
     }
 
     @Test fun degenerateBandStillKeepsEveryControlOnScreen() {
-        // A 6px band cannot hold three separated cells; they still may never leave the band.
+        // A 6px band cannot hold four separated cells; they still may never leave the band.
         val tiny = ScreenGeometry(widthPx = 2400, heightPx = 330, insetTopPx = 40, insetBottomPx = 24)
         val band = OverlayGeometry.usableVerticalRange(tiny, metrics)
         assertTrue(band.height < 7)
         val rects = OverlayGeometry.controlRects(DockSide.RIGHT, tiny, metrics, 0.5f)
+        assertEquals(4, rects.size)
         rects.forEach {
             assertTrue(it.top >= band.top)
             assertTrue(it.bottom <= band.bottom)

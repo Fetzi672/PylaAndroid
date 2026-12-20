@@ -255,11 +255,12 @@ class DetectPipelineTimingWiringTest {
     }
 
     @Test
-    fun `provider policy is untouched and requested provider is observation only`() {
+    fun `canvas switch preserves measured backend and requested provider is observation only`() {
         val factory = region(detectSource, "private fun createSessionWithFallback(", "private fun createXnnpackOrCpu(")
         assertOrder(
             factory,
             "val nnapiAttempted = preferredDevice != \"cpu\" && !isEmulator()",
+            "!InferenceTuner.keepXnnpack(preferredDevice, inheritedProvider)",
             "requestedProviderName = if (nnapiAttempted) \"NNAPI\" else \"XNNPACK\"",
             "if (nnapiAttempted) {",
             "opts.addNnapi()",

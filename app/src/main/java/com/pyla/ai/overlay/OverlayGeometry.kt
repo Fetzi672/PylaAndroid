@@ -136,7 +136,7 @@ object OverlayGeometry {
     }
 
     /**
-     * The three action controls stacked vertically inward from the (revealed) bubble.
+     * The four action controls stacked vertically inward from the (revealed) bubble.
      * Index 0 = Start (top), 1 = Pause/Resume (middle), 2 = Stop (bottom).
      */
     fun controlRects(side: DockSide, g: ScreenGeometry, m: OverlayMetrics, relativeY: Float): List<OverlayRect> {
@@ -144,14 +144,14 @@ object OverlayGeometry {
         val band = usableVerticalRange(g, m)
         val bandHeight = band.bottom - band.top
         val gap = m.controlGapPx
-        val columnHeight = m.controlSizePx * 3 + gap * 2
+        val columnHeight = m.controlSizePx * 4 + gap * 3
         // The reserved HUD band can be shorter than a full control column (very short displays).
-        // In that case the three cells shrink just enough to stay separated inside the band, instead
-        // of piling up as three overlapping windows half outside the safe area.
+        // In that case the four cells shrink just enough to stay separated inside the band, instead
+        // of piling up as four overlapping windows half outside the safe area.
         val shrunk = bandHeight < columnHeight
-        val shrinkGap = compactGap(bandHeight, gap)
+        val shrinkGap = minOf(compactGap(bandHeight, gap), ((bandHeight - 4) / 3).coerceAtLeast(0))
         val cell = if (shrunk) {
-            ((bandHeight - 2 * shrinkGap) / 3).coerceIn(1, minOf(m.controlSizePx, bandHeight))
+            ((bandHeight - 3 * shrinkGap) / 4).coerceIn(1, minOf(m.controlSizePx, bandHeight))
         } else {
             m.controlSizePx
         }
@@ -165,7 +165,7 @@ object OverlayGeometry {
         if (shrunk) {
             // Cells stay inside the band even when it is only a few pixels tall.
             val lastTop = (band.bottom - cell).coerceAtLeast(band.top)
-            return (0..2).map { i ->
+            return (0..3).map { i ->
                 val top = (band.top + i * step).coerceIn(band.top, lastTop)
                 OverlayRect(left, top, left + cell, top + cell)
             }
@@ -176,7 +176,7 @@ object OverlayGeometry {
         val columnTop = desiredTop.coerceIn(band.top, maxTop)
         val controlTopMax = (band.bottom - cell).coerceAtLeast(band.top)
 
-        return (0..2).map { i ->
+        return (0..3).map { i ->
             // Evenly spaced when the column fits; individually clamped on very short displays so no
             // control ever leaves the safe area.
             val top = (columnTop + i * (cell + gap)).coerceIn(band.top, controlTopMax)

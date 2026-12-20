@@ -30,10 +30,17 @@ internal object SessionTuning {
     fun tune(env: OrtEnvironment, model: File, fill: Float, emulator: Boolean): Tuned? {
         if (!threadsAreAutomatic()) return null
         val kept = HashMap<Int, OrtSession>()
+        val tuningStartedNanos = System.nanoTime()
+        fun elapsedMs(): Long = (System.nanoTime() - tuningStartedNanos) / 1_000_000L
+        var attempted = false
         return try {
             val choice = InferenceTuner.climb(
                 InferenceTuner.threadCandidates(Runtime.getRuntime().availableProcessors(), limit = 3),
             ) { threads ->
+                // Once the budget is spent keep the best measurement already made; do not start
+                // another cold candidate session on a device that is still slow.
+                if (attempted && !InferenceTuner.tuningBudgetRemaining(elapsedMs())) return@climb null
+                attempted = true
                 val created = xnnpack(env, model, threads) ?: return@climb null
                 val ms = measure(env, created, fill)
                 if (ms == null) close(created) else kept[threads] = created
@@ -43,7 +50,7 @@ internal object SessionTuning {
             var provider = "XNNPACK"
             var medianMs = choice.medianMs
             var nnapiMs: Long? = null
-            if (!emulator) {
+            if (!emulator && InferenceTuner.tuningBudgetRemaining(elapsedMs())) {
                 val nnapi = nnapi(env, model, choice.key)
                 if (nnapi != null) {
                     nnapiMs = measure(env, nnapi, fill)
@@ -101,12 +108,13 @@ internal object SessionTuning {
         if (shape.any { it <= 0L }) null else {
             val data = FloatArray(shape.fold(1L) { a, b -> a * b }.toInt()) { fill }
             val samples = ArrayList<Long>(RUNS)
-            repeat(RUNS) {
+            for (run in 0 until RUNS) {
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape).use { tensor ->
                     val started = System.nanoTime()
                     session.run(mapOf(name to tensor)).close()
                     samples.add((System.nanoTime() - started) / 1_000_000L)
                 }
+                if (run == 0 && !InferenceTuner.measureSecondSample(samples[0])) break
             }
             InferenceTuner.steadyMedian(samples)
         }

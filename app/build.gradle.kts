@@ -30,9 +30,17 @@ android {
         applicationId = "com.pyla.ai"
         minSdk = 26
         targetSdk = 34
-        versionCode = 40101
-        versionName = "4.1.1"
+        versionCode = 40200
+        versionName = "4.2.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+
+    if (providers.gradleProperty("pylaNativeReplay").orNull == "true") {
+        sourceSets.getByName("debug") {
+            java.srcDir("../tools/native-replay/src")
+            assets.srcDir("../.git/integration/replay-assets")
+            manifest.srcFile("../tools/native-replay/AndroidManifest.xml")
+        }
     }
 
     buildTypes {

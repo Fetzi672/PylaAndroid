@@ -42,6 +42,8 @@ class Detect(
      * setting always wins. Any measurement problem falls back to the previous fixed selection.
      */
     private val autoTune: Boolean = false,
+    private val poseV16: Boolean = false,
+    private val inheritedProvider: String? = null,
 ) {
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val preferredDevice: String = PylaConfig.load("cfg/general_config.toml")
@@ -53,7 +55,7 @@ class Detect(
     private val inputH: Int
     private val inputW: Int
     /** Legacy YOLO letterbox pad; the semantic variant uses 114/255 centred (see helper). */
-    private val padValue: Float = 128f / 255f
+    private val padValue: Float = if (poseV16) SemanticTerrainLetterbox.PAD_VALUE else 128f / 255f
     /** Non-null only when [semanticTerrain] was declared and manifest/model IO validated. */
     private var semanticRuntime: SemanticTerrainRuntime? = null
     private var configuredThreadCount = threads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
@@ -66,7 +68,6 @@ class Detect(
     private var requestedProviderName: String = "AUTO"
 
     init {
-        try { org.opencv.core.Core.setNumThreads(configuredThreadCount) } catch (_: Throwable) {}
         modelFile = resolveModel(modelPath)
         // Manifest lives beside the *resolved* file, which may be an immutable terrain generation
         // directory. Never look in the legacy root/models slot and never continue without it.
@@ -130,7 +131,8 @@ class Detect(
     private fun createSessionWithFallback(f: File, threads: Int): Pair<OrtSession, String> {
         // Observation only: the provider this call intends to build, before any fallback happens.
         // Same short-circuit order as the original condition, so no extra isEmulator() probe runs.
-        val nnapiAttempted = preferredDevice != "cpu" && !isEmulator()
+        val nnapiAttempted = preferredDevice != "cpu" && !isEmulator() &&
+            !InferenceTuner.keepXnnpack(preferredDevice, inheritedProvider)
         requestedProviderName = if (nnapiAttempted) "NNAPI" else "XNNPACK"
         if (nnapiAttempted) {
             val opts = baseOptions(threads)
@@ -146,7 +148,7 @@ class Detect(
         } else if (preferredDevice == "cpu") {
             Log.i(TAG, "cpu_or_gpu=cpu, skipping NNAPI for ${f.name}")
         } else {
-            Log.i(TAG, "Emulator/x86 detected, skipping NNAPI for ${f.name}")
+            Log.i(TAG, "Emulator or inherited XNNPACK, skipping NNAPI for ${f.name}")
         }
         return createXnnpackOrCpu(f, threads)
     }
@@ -229,6 +231,10 @@ class Detect(
     }
 
     private fun preprocess(img: Mat): Triple<FloatBuffer, Int, Int> {
+        if (poseV16) {
+            val (buffer, geometry) = preprocessSemantic(img)
+            return Triple(buffer, geometry.contentWidth, geometry.contentHeight)
+        }
         val h = img.rows(); val w = img.cols()
         val scale = minOf(inputH.toDouble() / h, inputW.toDouble() / w)
         val nw = (w * scale).toInt(); val nh = (h * scale).toInt()
@@ -236,7 +242,7 @@ class Detect(
         Imgproc.resize(img, resized, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
 
         val planeSize = inputH * inputW
-        val scratch = preprocessScratch.get()
+        val scratch = checkNotNull(preprocessScratch.get())
         val byteCount = nw * nh * 3
         val bytes = scratch.bytes(byteCount)
         val floats = scratch.floats(3 * planeSize)
@@ -273,7 +279,7 @@ class Detect(
             Size(geometry.contentWidth.toDouble(), geometry.contentHeight.toDouble()),
             0.0, 0.0, Imgproc.INTER_LINEAR,
         )
-        val scratch = semanticScratch.get()
+        val scratch = checkNotNull(semanticScratch.get())
         val contentBytes = geometry.contentWidth * geometry.contentHeight * 3
         val bytes = scratch.bytes(contentBytes)
         resized.get(0, 0, bytes)
@@ -295,7 +301,7 @@ class Detect(
             }
             y++
         }
-        return FloatBuffer.wrap(floats, 0, 3 * planeSize) to geometry
+        return scratch.tensor.stage(floats, 3 * planeSize) to geometry
     }
 
     /**
@@ -508,7 +514,11 @@ class Detect(
         val decodeStart = timed.runEndedAtMs
 
         val nDet = prediction.shape[0]; val nCh = prediction.shape[1]
-        val nClasses = nCh - 4
+        val poseGeometry = if (poseV16) {
+            require(nCh == PoseV16.CHANNELS && classes == PoseV16.labels) { "Unexpected entity pose layout" }
+            SemanticTerrainLetterbox.compute(img.cols(), img.rows(), inputW, inputH)
+        } else null
+        val nClasses = if (poseV16) PoseV16.labels.size else nCh - 4
         if (nClasses <= 0) {
             recordStage(timingStages.decode, decodeStart)
             return emptyMap()
@@ -517,7 +527,11 @@ class Detect(
         val boxes = ArrayList<FloatArray>(); val scores = ArrayList<Float>(); val classIds = ArrayList<Int>()
         for (i in 0 until nDet) {
             var best = 0f; var bestCls = 0
-            for (c in 0 until nClasses) {
+            if (poseV16) {
+                bestCls = PoseV16.best(prediction.data, i * nCh, confThresh)
+                if (bestCls < 0) continue
+                best = prediction.get(i, 4 + bestCls)
+            } else for (c in 0 until nClasses) {
                 val v = prediction.get(i, 4 + c)
                 if (v > best) { best = v; bestCls = c }
             }
@@ -526,6 +540,7 @@ class Detect(
             val cy = prediction.get(i, 1)
             val bw = prediction.get(i, 2)
             val bh = prediction.get(i, 3)
+            if (poseV16 && (!cx.isFinite() || !cy.isFinite() || !bw.isFinite() || !bh.isFinite() || bw <= 0f || bh <= 0f)) continue
             // YOLO emits cx/cy/width/height. NMS, like the PC implementation, requires xyxy.
             boxes.add(floatArrayOf(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f))
             scores.add(best); classIds.add(bestCls)
@@ -541,9 +556,13 @@ class Detect(
         for ((cls, idxs) in clsGroups) {
             val keep = nms(idxs.map { boxes[it] }, idxs.map { scores[it] }, 0.6f)
             val clsName = classes?.getOrNull(cls) ?: cls.toString()
-            val list = results.getOrPut(clsName) { ArrayList() }
+            val list = ArrayList<FloatArray>()
             for (k in keep) {
                 val origIdx = idxs[k]; val b = boxes[origIdx]
+                if (poseGeometry != null) {
+                    PoseV16.map(b, poseGeometry, origW, origH)?.let { list.add(it) }
+                    continue
+                }
                 list.add(floatArrayOf(
                     (b[0] * scaleW).toFloat(),
                     (b[1] * scaleH).toFloat(),
@@ -551,6 +570,7 @@ class Detect(
                     (b[3] * scaleH).toFloat(),
                 ))
             }
+            if (list.isNotEmpty()) results[clsName] = list
         }
         recordStage(timingStages.decode, decodeStart)
         return results
@@ -681,6 +701,7 @@ class Detect(
     }
 
     private class SemanticPreprocessScratch {
+        val tensor = NativeTensorScratch()
         private var byteBuffer = ByteArray(0)
         private var floatBuffer = FloatArray(0)
 

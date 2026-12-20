@@ -26,12 +26,18 @@ class ChaosContinuationWiringTest {
     @Test fun enginePassesGenerationAndActualCaptureTime() {
         val e = source("BotEngine")
         assertTrue(e.contains("classifyAdmitted(mat, chaosGeneration, copied.capturedAtMs)"))
-        assertTrue(e.contains("classifyAdmitted(currentMat, chaosGeneration, frame.capturedAtMs)"))
+        assertTrue(e.contains("admitObservation(play.readMenuFrame(currentMat, chaosGeneration, frame.capturedAtMs))"))
+        assertTrue(source("Play").contains("StateFinder.pairedObservation(image, epoch, captured, menuLanes)"))
         val wrapper = method(e, "private fun classifyAdmitted(", "private lateinit var windowController")
         assertTrue(wrapper.contains("StateFinder.getStateObservation(mat, chaosGeneration, capturedAtMs)"))
         assertFalse(wrapper.contains("capturedAtMs = SystemClock"))
-        assertTrue(e.indexOf("val chaosGeneration = PhoneVisualCues.chaosObservationGeneration()") <
-            e.indexOf("val copied = capture.copyLatestFrame(stateFrameBuffer)"))
+        val fallback = e.indexOf("?: capture.copyLatestFrame(stateFrameBuffer)")
+        val bound = e.indexOf("val chaosGeneration = PhoneVisualCues.chaosObservationGeneration()")
+        assertTrue(bound >= 0 && fallback > bound)
+        assertTrue(e.contains("key.chaos == chaosGeneration"))
+        assertTrue(e.contains("shared?.let { admitObservation(it.observation) }"))
+        assertTrue(e.contains("ticket.key == key"))
+        assertTrue(e.contains("play.main(mat, brawler, state, frame.capturedAtMs, chaosGeneration,"))
     }
     @Test fun classifierThreadsCaptureMetadataAndUnboundCallsAreReadOnly() {
         val s = source("StateFinder")
@@ -49,7 +55,7 @@ class ChaosContinuationWiringTest {
         assertTrue(source("LobbyAutomation").contains("StateFinder.getState(mat, chaosGeneration, frame.capturedAtMs)"))
         val p = source("Play")
         assertTrue(p.contains("classificationCapturedAtMs = capturedAtMs"))
-        assertTrue(p.contains("StateFinder.getStateObservation(it, classificationGeneration, classificationCapturedAtMs)"))
+        assertTrue(p.contains("StateFinder.pairedObservation(it, classificationGeneration, classificationCapturedAtMs, menuLanes)"))
     }
     @Test fun lifecycleRevocationIsAtomicWithTheOwnerCheck() {
         val engine = source("BotEngine")

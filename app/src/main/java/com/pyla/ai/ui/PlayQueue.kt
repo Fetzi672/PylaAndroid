@@ -28,7 +28,7 @@ class QueueEntryUi(
     fun toMap(): MutableMap<String, Any> {
         val cur = current.toIntOrNull() ?: 0
         return hashMapOf(
-            "brawler" to brawler.trim().lowercase().ifBlank { "shelly" },
+            "brawler" to brawler.trim().lowercase().ifBlank { "shelly" }.let { if (it == "thunder frogs") "thunderfrogs" else it },
             "type" to type,
             "trophies" to (if (type == "trophies") cur else 0),
             "wins" to (if (type == "wins") cur else 0),

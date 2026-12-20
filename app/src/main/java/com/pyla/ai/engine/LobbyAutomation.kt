@@ -80,17 +80,58 @@ class LobbyAutomation(
      * 40 ms hold are unchanged from the PC parity path.
      */
     fun checkForIdle(frame: Mat, guard: () -> Boolean = EngineSessionAuthority.DENY) {
+        if (!idleSurface(frame) || !reconnectEvidence(frame)) return
         val w = frame.cols(); val h = frame.rows()
-        if (w <= 0 || h <= 0) return
+        val hr = com.pyla.ai.capture.UiLayout.unit(w, h).toFloat()
+        fun mapY(base: Int) = com.pyla.ai.capture.UiLayout.y(base.toDouble(), w, h).toFloat()
+        val btn = buttonsConfig().getIntArray("idle_reconnect")
+        val bx = if (btn.size >= 2) btn[0] else 540
+        val by = if (btn.size >= 2) btn[1] else 630
+        // Re-evaluate the caller's authority immediately before the side effect. The same guard
+        // is retained through the queued dispatch, so a revocation between here and dispatch
+        // also denies the tap.
+        if (!guard()) {
+            DiagnosticLog.sample("idle.denied", "phase=before_queue", 3000)
+            return
+        }
+        Log.i(TAG, "Idle detected, reconnecting at ($bx,$by)")
+        BotStatus.action("Idle popup detected, reconnecting")
+        windowController.guardedNavigationTap(centerX(bx, w, hr), mapY(by), guard)
+    }
+
+    private fun reconnectEvidence(frame: Mat): Boolean {
+        val w = frame.cols(); val h = frame.rows()
+        val unit = com.pyla.ai.capture.UiLayout.unit(w,h).toFloat()
+        fun x(base: Int) = centerX(base,w,unit).toInt()
+        fun y(base: Int) = com.pyla.ai.capture.UiLayout.y(base.toDouble(),w,h).toInt()
+        if (x(423) < 0 || y(400) < 0 || x(1460) > w || y(796) > h) return false
+        val panel = Rect(x(460),y(400),x(1460)-x(460),y(675)-y(400))
+        val label = Rect(x(423),y(584),x(646)-x(423),y(796)-y(584))
+        if (panel.area() <= 0 || label.area() <= 0) return false
+        val background = Mat(frame,panel)
+        val flat = try { flatDarkDialogPixels(background, panel.area()*0.59) } finally { background.release() }
+        if (flat == 0) return false
+        val roi = Mat(frame,label); val mask = Mat()
+        return try {
+            org.opencv.core.Core.inRange(roi,org.opencv.core.Scalar(161.0,161.0,161.0),
+                org.opencv.core.Scalar(255.0,255.0,255.0),mask)
+            ReconnectEvidence.accepts(flat,panel.area().toInt(),org.opencv.core.Core.countNonZero(mask),label.area().toInt())
+        } finally { mask.release(); roi.release() }
+    }
+
+    /** Pure pixel probe: the gameplay reader may veto but cannot request reconnection. */
+    internal fun idleSurface(frame: Mat): Boolean {
+        val w = frame.cols(); val h = frame.rows()
+        if (w <= 0 || h <= 0) return false
         // The dialog is centred on every aspect ratio and follows the game's UI scale.
         val hr = com.pyla.ai.capture.UiLayout.unit(w, h).toFloat()
-        if (hr <= 0f) return
+        if (hr <= 0f) return false
         fun mapY(base: Int) = com.pyla.ai.capture.UiLayout.y(base.toDouble(), w, h).toFloat()
         val xStart = centerX(460, w, hr).toInt().coerceIn(0, w)
         val xEnd = centerX(1460, w, hr).toInt().coerceIn(0, w)
         val yStart = mapY(400).toInt().coerceIn(0, h)
         val yEnd = mapY(675).toInt().coerceIn(0, h)
-        if (xEnd <= xStart || yEnd <= yStart) return
+        if (xEnd <= xStart || yEnd <= yStart) return false
         val cropped = Mat(frame, Rect(xStart, yStart, xEnd - xStart, yEnd - yStart))
         // Same HSV window as the PC version (lobby_automation.check_for_idle): the dark,
         // low-saturation dim overlay shown behind the in-match inactivity dialog.
@@ -100,19 +141,9 @@ class LobbyAutomation(
             val legacy = PylaUtils.countHsvPixels(cropped, doubleArrayOf(0.0, 0.0, 10.0), doubleArrayOf(30.0, 60.0, 67.0))
             if (legacy > threshold) legacy else flatDarkDialogPixels(cropped, threshold.toDouble())
         } finally { cropped.release() }
+        DiagnosticLog.sample("idle.probe", "surface=${gray > threshold} pixels=$gray threshold=${threshold.toInt()}", 3000)
         if (verboseDebug) Log.i(TAG, "gray=$gray (threshold=${threshold.toInt()})")
-        if (gray > threshold) {
-            val btn = buttonsConfig().getIntArray("idle_reconnect")
-            val bx = if (btn.size >= 2) btn[0] else 540
-            val by = if (btn.size >= 2) btn[1] else 630
-            // Re-evaluate the caller's authority immediately before the side effect. The same guard
-            // is retained through the queued dispatch, so a revocation between here and dispatch
-            // also denies the tap.
-            if (!guard()) return
-            Log.i(TAG, "Idle detected (gray=$gray), reconnecting at ($bx,$by)")
-            BotStatus.action("Idle popup detected, reconnecting")
-            windowController.guardedNavigationTap(centerX(bx, w, hr), mapY(by), guard)
-        }
+        return gray > threshold
     }
 
     /**

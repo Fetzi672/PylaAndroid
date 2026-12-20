@@ -21,6 +21,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import com.pyla.ai.capture.ScreenRecording
 import com.pyla.ai.engine.BotEngine
 import com.pyla.ai.engine.BotStatus
 import com.pyla.ai.engine.HudTelemetry
@@ -147,6 +148,7 @@ class OverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        ScreenRecording.stop()
         handler.removeCallbacksAndMessages(null)
         runCatching { (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).unregisterDisplayListener(displayListener) }
         removeControls()
@@ -284,7 +286,7 @@ class OverlayService : Service() {
 
     private fun ensureControls(visible: Boolean) {
         if (visible && controlViews.isEmpty()) {
-            for (i in 0..2) {
+            for (i in 0..3) {
                 val p = baseParams(metrics.controlSizePx, metrics.controlSizePx, touchable = true)
                 val v = ControlView(this, i)
                 v.setEngine(running, paused)
@@ -495,6 +497,7 @@ class OverlayService : Service() {
     }
 
     private fun stopBot() {
+        ScreenRecording.stop()
         bubbleView?.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
         BotEngine.instance?.stop()
         com.pyla.ai.capture.CaptureService.stop(this)
@@ -505,6 +508,7 @@ class OverlayService : Service() {
             0 -> startBot()
             1 -> pauseResume()
             2 -> stopBot()
+            3 -> ScreenRecording.toggle(this)
         }
         refreshStatus()
     }
@@ -731,8 +735,13 @@ class OverlayService : Service() {
             canvas.drawCircle(cx, cy, r - 1f, fill)
             // The bubble shows the packaged Pyla icon, never a drawn letter mark.
             icon.draw(canvas, cx, cy, (r - 3f * density).coerceAtLeast(1f))
-            ring.color = color
+            ring.color = if (ScreenRecording.active) RED else color
             canvas.drawCircle(cx, cy, r - 2f, ring)
+            if (ScreenRecording.active) {
+                fill.color = RED
+                canvas.drawCircle(cx + r * .58f, cy - r * .58f, r * .19f, fill)
+                fill.color = HudTheme.bubbleFill
+            }
         }
     }
 
@@ -755,6 +764,7 @@ class OverlayService : Service() {
         private val labelText: String get() = when (index) {
             0 -> "Start"
             1 -> if (paused) "Resume" else "Pause"
+            3 -> if (ScreenRecording.active) "End REC" else "Record"
             else -> "Stop"
         }
 
@@ -762,9 +772,10 @@ class OverlayService : Service() {
             enabled = when (index) {
                 0 -> !running
                 1 -> running
+                3 -> ScreenRecording.active || (running && !ScreenRecording.busy)
                 else -> running
             }
-            contentDescription = "$labelText, ${if (enabled) "enabled" else "disabled"}"
+            contentDescription = "${if (index == 3) { if (ScreenRecording.active) "Stop screen recording" else "Start screen recording" } else labelText}, ${if (enabled) "enabled" else "disabled"}"
             invalidate()
         }
 
@@ -781,7 +792,7 @@ class OverlayService : Service() {
             canvas.drawCircle(cx, cy, r - 2f, ring)
             icon.color = withAlpha(if (enabled) accent else MUTED, (255 * a).roundToInt())
             drawIcon(canvas, cx, cy - 3f * density, r * 0.34f)
-            label.textSize = 8f * density
+            label.textSize = min(8f * density, r * 0.32f)
             label.color = withAlpha(if (enabled) accent else MUTED, (255 * a).roundToInt())
             canvas.drawText(labelText, cx, cy + r * 0.62f, label)
         }
@@ -802,6 +813,9 @@ class OverlayService : Service() {
                         canvas.drawRect(cx + r * 0.2f, cy - r, cx + r * 0.75f, cy + r, icon)
                     }
                 }
+                3 -> if (ScreenRecording.active) {
+                    canvas.drawRoundRect(cx-r*.73f, cy-r*.73f, cx+r*.73f, cy+r*.73f, r*.2f, r*.2f, icon)
+                } else canvas.drawCircle(cx, cy, r*.86f, icon)
                 else -> { // stop square
                     canvas.drawRect(cx - r * 0.7f, cy - r * 0.7f, cx + r * 0.7f, cy + r * 0.7f, icon)
                 }

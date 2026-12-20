@@ -31,6 +31,7 @@ class PlaystyleTransactionBoundaryTest {
             evidence.observe(true, 1, true, 900L, 1_100L)
             assertTrue(evidence.observe(true, 1, true, 1_000L, 1_100L).admitted)
             set("gameplayEvidence", evidence)
+            set("fixMovementKeys", FixMovementState(2.4, 1.4))
             val buttons = AttackButtonEvidenceGate(Play.MAX_EVIDENCE_FRAME_AGE_MS)
             buttons.observe(point, 900L, 1_100L, InputCoordinates.geometryGeneration)
             button = buttons.observe(point, 1_000L, 1_100L, InputCoordinates.geometryGeneration)!!
@@ -50,8 +51,8 @@ class PlaystyleTransactionBoundaryTest {
         fun get(name: String): Any? = Play::class.java.getDeclaredField(name).apply { isAccessible = true }.get(play)
         fun apply(vararg intents: PlaystyleIntent) {
             val type = Class.forName("com.pyla.ai.engine.Play\$PlaystyleOutcome\$Decided")
-            val decision = type.declaredConstructors.single { it.parameterCount == 5 }.apply { isAccessible = true }
-                .newInstance(PlaystyleMovement.Still, intents.toList(), PyDict(LinkedHashMap(persisted.map)), get("scriptHoldEpochRevision"), 0)
+            val decision = type.declaredConstructors.single { it.parameterCount == 6 }.apply { isAccessible = true }
+                .newInstance(PlaystyleMovement.Still, intents.toList(), PyDict(LinkedHashMap(persisted.map)), get("scriptHoldEpochRevision"), 0, null)
             synchronized(play) {
                 Play::class.java.getDeclaredMethod("applyPlaystyleDecision", type, Long::class.javaPrimitiveType, Thread::class.java)
                     .apply { isAccessible = true }.invoke(play, decision, 0L, Thread.currentThread())

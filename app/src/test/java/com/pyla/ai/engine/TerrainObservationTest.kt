@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TerrainObservationTest {
+    @Test fun deferredTerrainCannotSurviveMenuOrCaptureExpiry() {
+        val terrain = TerrainObservation(walls = listOf(box(1f)), waters = listOf(box(2f)))
+        val sample = TerrainSample(terrain, 9L, 500L)
+        assertSame(terrain, sample.forFrame(9L, 3500L, 3000L))
+        assertNull(sample.forFrame(10L, 501L, 3000L))
+        assertNull(sample.forFrame(9L, 3501L, 3000L))
+        assertNull(sample.forFrame(9L, 499L, 3000L))
+    }
+
     private fun box(x: Float) = floatArrayOf(x, 2f, x + 1f, 3f)
     @Test fun waterFenceAndBoundsAreMovementOnly() {
         val input = mapOf("wall" to listOf(box(1f)), "bush" to listOf(box(2f)),

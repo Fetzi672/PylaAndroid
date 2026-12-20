@@ -40,3 +40,13 @@ data class TerrainObservation(
         }
     }
 }
+/** Model deferral may delay the next sample, never renew the old scene. */
+internal class TerrainSample(
+    private val terrain: TerrainObservation,
+    private val generation: Long,
+    private val capturedAtMs: Long,
+) {
+    fun forFrame(epoch: Long, frameMs: Long, maxAgeMs: Long): TerrainObservation? =
+        terrain.takeIf { epoch == generation && capturedAtMs > 0 && frameMs >= capturedAtMs &&
+            frameMs - capturedAtMs <= maxAgeMs }
+}

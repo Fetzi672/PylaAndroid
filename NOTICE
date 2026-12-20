@@ -12,3 +12,9 @@ logic. Changes were made: the logic was rewritten in Kotlin for Android, and
 models and playstyles were adapted for on-device use.
 
 This material is unofficial and is not endorsed by Supercell.
+Android integration of PylaAI 0.8.23 (1e045bbc3ff6c5c21d964cdd6b2720544f81fa02):
+updated brawler catalog, recognition templates, entity and terrain networks;
+Android inference tiers derived from the Pose26 graph with shared weights.
+The embedded Ultralytics metadata in the entity model identifies AGPL-3.0
+(https://www.gnu.org/licenses/agpl-3.0.html). This notice does not replace
+third-party license terms or grant permission for redistribution.

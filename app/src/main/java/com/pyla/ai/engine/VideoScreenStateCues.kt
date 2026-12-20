@@ -31,6 +31,18 @@ object VideoScreenStateCues {
         "starts_in" to listOf(1550,920,350,160),
     )
 
+    /** Probe the smaller required control first. Keep evaluating independent groups:
+     * even after a hit another candidate may change the result to transition. */
+    internal fun probe(test: (String) -> Boolean): String? {
+        val observed = mutableSetOf<String>()
+        fun hit(name: String) = test(name).also { if (it) observed.add(name) }
+        if (hit("players_found") && !hit("search_exit")) hit("search_exit_disabled")
+        if (hit("result_trophy") && (hit("rank") || hit("rank_win")) && hit("result_exit")) hit("play_again")
+        if (hit("brawlers_left")) hit("defeated")
+        if (!(hit("sole_survivor") && hit("showdown")) && hit("starts_in")) hit("every_brawler")
+        return classify(observed)
+    }
+
     fun classify(observed: Set<String>): String? {
         val matches = if ("rank_win" in observed) observed + "rank" else observed
         fun has(vararg names: String) = names.all { it in matches }

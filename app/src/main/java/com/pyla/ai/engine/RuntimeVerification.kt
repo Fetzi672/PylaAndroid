@@ -16,8 +16,9 @@ enum class RuntimeState(val label: String) {
             value == "transition" -> TRANSITION
             value == "result_preview" -> RESULT
             value == "shop" -> SHOP
-            value == "popup" -> POPUP
+            value == "popup" || value == "news_card" || value == "progress_close" -> POPUP
             value?.startsWith("end_") == true -> RESULT
+            value in setOf("present", "daily_wins", "buffie_machine", "buffie") ||
             value == "nano_noodles" || value == "trophy_reward" || value == "reward_continue" || value == "reward_reveal" || value == "prestige_milestone" ||
                 value?.startsWith("star_drop_") == true -> REWARD
             // Absence of a menu match is not positive gameplay evidence.

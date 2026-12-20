@@ -15,6 +15,9 @@ class PylaApp : Application() {
         Log.i("Pyla", "=== PylaAI starting ===")
         try {
             val ok = OpenCVLoader.initLocal()
+            // OpenCV's thread pool is process-wide. Set it before any reader starts, not
+            // when ORT changes model tiers while another thread is inside matchTemplate.
+            if (ok) org.opencv.core.Core.setNumThreads(1)
             Log.i("Pyla", "OpenCV initLocal: $ok")
             if (!ok) DiagnosticLog.failure("app", "opencv_init", "init_returned_false")
         } catch (t: Throwable) {

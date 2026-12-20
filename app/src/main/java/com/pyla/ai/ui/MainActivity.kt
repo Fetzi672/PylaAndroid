@@ -71,6 +71,17 @@ class MainActivity : ComponentActivity() {
                 outline = PylaColors.Outline,
             )
             MaterialTheme(colorScheme = scheme) {
+                var showUsageNotice by remember { mutableStateOf(!LocalUsageStats.noticeSeen(applicationContext)) }
+                LaunchedEffect(Unit) {
+                    if (savedInstanceState == null && LocalUsageStats.isEnabled(applicationContext)) LocalUsageStats.recordUse(applicationContext)
+                }
+                if (showUsageNotice) {
+                    LocalUsageStatsNoticeDialog { enable ->
+                        LocalUsageStats.choose(applicationContext, enable)
+                        if (enable) LocalUsageStats.recordUse(applicationContext)
+                        showUsageNotice = false
+                    }
+                }
                 Surface(modifier = Modifier.fillMaxSize(), color = PylaColors.Background) {
                     var assetsReady by remember { mutableStateOf(PylaConfig.isReady()) }
                     LaunchedEffect(Unit) {

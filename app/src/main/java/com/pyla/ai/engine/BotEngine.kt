@@ -28,7 +28,9 @@ class BotEngine(
     companion object {
         private const val TAG = "PylaEngine"
         private const val CAPTURE_STARTUP_TIMEOUT_MS = 15_000L
-        private const val NO_DETECTIONS_ACTION_THRESHOLD_SEC = 8 * 60.0
+        private const val MAX_LOBBY_START_PAIR_ATTEMPTS = 3
+        private const val LOBBY_PAIR_CAPTURE_WAIT_MS = 1_500L
+        private const val LOBBY_PAIR_POLL_MS = 50L
         private val sessionOwnershipLock = Any()
         @Volatile var instance: BotEngine? = null
             private set
@@ -64,6 +66,28 @@ class BotEngine(
             if (priorObservationAtMs > nowElapsedMs) return false
             if (nowElapsedMs - priorObservationAtMs > STALE_RECOVERY_MAX_EVIDENCE_AGE_MS) return false
             return observedClassifier == "unknown"
+        }
+
+        /**
+         * Screen gate for the sustained player-only no-detection restart.
+         *
+         * Unlike [staleRecoveryAuthorized], the player may already be missing for the configured
+         * window (default 300s), so the match observation is no longer within the short frame
+         * freshness window. It must still have been positively admitted in this session, the
+         * current frame must be fresh, the game package (not an unrelated app) must be in front,
+         * and the current classifier must not report a known menu screen. A known menu is positive
+         * evidence that gameplay is not running and therefore never authorizes a relaunch.
+         */
+        internal fun playerRestartScreenAuthorized(
+            admittedMatchInSession: Boolean,
+            observedClassifier: String,
+            gameForeground: Boolean,
+            frameFresh: Boolean,
+        ): Boolean {
+            if (!admittedMatchInSession) return false
+            if (!gameForeground) return false
+            if (!frameFresh) return false
+            return observedClassifier == "unknown" || observedClassifier == "match"
         }
 
         fun saveBrawlerData(data: List<MutableMap<String, Any>>) {
@@ -118,6 +142,12 @@ class BotEngine(
         sessionLive = { instance === this && !stopRequested.get() && !paused.get() },
     )
 
+    // Screen/player recovery watchdogs. Both are driven only by fresh frames from the game
+    // package foreground and are cleared on Pause/Stop/session boundaries.
+    private lateinit var frozenScreenWatch: FrozenScreenWatch
+    private lateinit var playerDetectionWatch: PlayerDetectionWatch
+    @Volatile private var admittedGameplayInSession = false
+
     // Settled-session ownership: the instance is retained until BOTH the main worker's resource
     // cleanup AND the state-checker worker have settled, then cleared iff it is still the owner.
     // A delayed cleanup from an old session therefore cannot clear a new owner, reset new status or
@@ -138,17 +168,26 @@ class BotEngine(
 
     private fun gameplayInputAllowed(): Boolean = instance === this &&
         !stopRequested.get() && !paused.get() &&
+        com.pyla.ai.input.InputService.foregroundPackage() == gamePackage &&
         stateAuthority.snapshot(SystemClock.elapsedRealtime()).state == "match"
 
     private fun observeState(observed: String, capturedAtMs: Long, gameplay: Boolean = false,
         expectedRevision: Long? = null): String? {
         val snapshot = synchronized(stateLock) {
             if (instance !== this || stopRequested.get() || paused.get() ||
+                com.pyla.ai.input.InputService.foregroundPackage() != gamePackage ||
                 (expectedRevision != null && expectedRevision != stateRevision)) return latestState
             val now = SystemClock.elapsedRealtime()
             val next = if (gameplay && (observed == "match" || observed == "unknown"))
                 stateAuthority.gameplay(observed == "match", capturedAtMs, now)
             else stateAuthority.menu(observed, capturedAtMs, now)
+            if (gameplay && observed == "match" && next.state == "match") {
+                admittedGameplayInSession = true
+            } else if (!gameplay && observed != "unknown" && observed != "match" && next.state != "match") {
+                // Positive menu evidence means the game is not in gameplay: a later unverified
+                // screen must not inherit match authority for a no-detection relaunch.
+                admittedGameplayInSession = false
+            }
             if (::stageManager.isInitialized) stageManager.navigationStateObserved(next.state)
             BotStatus.currentState = next.state ?: "unknown"
             if (next.state == "match") {
@@ -180,6 +219,11 @@ class BotEngine(
      */
     private fun classifyAdmitted(mat: Mat, chaosGeneration: Long?, capturedAtMs: Long): String {
         val observation = StateFinder.getStateObservation(mat, chaosGeneration, capturedAtMs)
+        return admitObservation(observation)
+    }
+
+    private val frameExchange = FrameExchange<StateFinder.StateObservation>()
+    private fun admitObservation(observation: StateFinder.StateObservation): String {
         val priorState = latestState
         val priorAt = latestObservationAtMs
         val admitted = MenuMatchArbitration.menuMayDisplaceMatch(
@@ -269,6 +313,7 @@ class BotEngine(
         // the older generation and their samples are discarded on completion.
         resetHudTelemetry(announcePlaystyle = false)
         stateAuthority.reset()
+        admittedGameplayInSession = false
         BotStatus.bindGameplayStatusGuard { gameplayInputAllowed() }
         BotStatus.inputConnected = com.pyla.ai.input.InputService.isConnected()
         BotStatus.queueSummary = queueData.joinToString(", ") { it["brawler"].toString() }
@@ -285,7 +330,7 @@ class BotEngine(
         loopThread = HandlerThread("pyla-bot-loop").apply { start() }
         val posted = Handler(loopThread.looper).post {
             try {
-                bootstrapAndRun()
+                InputScheduling().duringRun { bootstrapAndRun() }
             } catch (t: Throwable) {
                 DiagnosticLog.failure("engine", "bootstrap", "unhandled", t)
                 PylaLog.e(TAG, "engine bootstrap failed", t)
@@ -370,6 +415,7 @@ class BotEngine(
             tileDetectorModelPath = "models/tileDetector.onnx",
             closeTileDetectorModelPath = "models/closeTileDetector.onnx",
             pylaScript = pylaScript,
+            idleSurface = lobbyAutomator::idleSurface,
             inputAllowed = { gameplayInputAllowed() },
         )
         stageManager = StageManager(
@@ -380,12 +426,14 @@ class BotEngine(
                 instance === this && !stopRequested.get() && !paused.get() &&
                     com.pyla.ai.input.InputService.foregroundPackage() == gamePackage
             },
+            confirmLobbyStart = { confirmFreshLobbyStart() },
+            lobbyDeadline = { playDeadlineMs },
         )
 
         startTimeMs = System.currentTimeMillis()
         saveBrawlerData(queueData)
 
-        stateThread = HandlerThread("pyla-state-checker", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
+        stateThread = HandlerThread("pyla-state-checker", Process.THREAD_PRIORITY_DEFAULT).apply { start() }
         val statePosted = Handler(stateThread.looper).post {
             try {
                 stateCheckerLoop()
@@ -419,6 +467,10 @@ class BotEngine(
         val firstStop = !stopRequested.getAndSet(true)
         // Terminal lifecycle revocation: every retained/in-flight request is denied forever.
         sessionAuthority.close()
+        frameExchange.close()
+        admittedGameplayInSession = false
+        if (::frozenScreenWatch.isInitialized) frozenScreenWatch.reset(SystemClock.elapsedRealtime())
+        if (::playerDetectionWatch.isInitialized) playerDetectionWatch.reset()
         if (::stageManager.isInitialized) stageManager.invalidateNavigation()
         stateAuthority.invalidate(SystemClock.elapsedRealtime())
         // Release owned input exactly once, while this instance is still the owner. Cleanup of an
@@ -510,6 +562,10 @@ class BotEngine(
         // Invalidate on BOTH Pause and Resume: a request admitted before an unsampled
         // Pause->Resume pair is bound to a superseded epoch and can never be revived.
         sessionAuthority.invalidate()
+        frameExchange.invalidate()
+        admittedGameplayInSession = false
+        if (::frozenScreenWatch.isInitialized) frozenScreenWatch.reset(SystemClock.elapsedRealtime())
+        if (::playerDetectionWatch.isInitialized) playerDetectionWatch.reset()
         synchronized(stateLock) {
             paused.set(p)
             stateRevision++
@@ -557,12 +613,24 @@ class BotEngine(
         var loggedFirstFrame = false
         var lastLoggedState: String? = null
         val timeConfig = PylaConfig.load("cfg/time_tresholds.toml")
+        frozenScreenWatch = FrozenScreenWatch(
+            RecoveryConfig.thresholdSeconds(
+                timeConfig, RecoveryConfig.FROZEN_SCREEN_RESTART_KEY,
+                FrozenScreenWatch.DEFAULT_LIMIT_SECONDS,
+            ),
+        )
+        playerDetectionWatch = PlayerDetectionWatch(
+            RecoveryConfig.thresholdSeconds(
+                timeConfig, RecoveryConfig.NO_DETECTIONS_RESTART_KEY,
+                PlayerDetectionWatch.DEFAULT_LIMIT_SECONDS,
+            ),
+        )
         val stateCheckIntervalMs =
             (timeConfig.getDouble("state_check", 3.0) * 1000).toLong().coerceAtLeast(10L)
         val idleIntervalMs =
             (timeConfig.getDouble("idle", 3.0) * 1000).toLong().coerceAtLeast(10L)
-        // As on PC, no_detections controls how often stale detections are checked. The actual
-        // recovery threshold is eight minutes, not the check interval itself.
+        // As on PC, no_detections controls how often the player-only no-detection restart is
+        // checked. The recovery threshold itself is no_detections_restart (default 300s).
         val noDetectionsCheckIntervalMs =
             (timeConfig.getDouble("no_detections", 30.0) * 1000).toLong().coerceAtLeast(10L)
         var lastStateCheckMs = 0L
@@ -570,6 +638,9 @@ class BotEngine(
         var lastNoDetectionsCheckMs = 0L
         var lastCrashCheckMs = 0L
         var stateFrameBuffer: IntArray? = null
+        var idleBuffer: IntArray? = null
+        var requested: FrameExchange.Ticket<StateFinder.StateObservation>? = null
+        var requestSource: CaptureService? = null
         while (!stopRequested.get()) {
             if (instance !== this) return
             val iteration = sessionAuthority.beginRequest() ?: return
@@ -580,14 +651,52 @@ class BotEngine(
             val observationRevision = synchronized(stateLock) { stateRevision }
             try {
                 val now = System.currentTimeMillis()
+                val nowElapsed = SystemClock.elapsedRealtime()
                 if (now - lastCrashCheckMs >= crashCheckIntervalMs) {
                     lastCrashCheckMs = now
                     gameWatchdog(now)
                 }
                 val fg = com.pyla.ai.input.InputService.foregroundPackage()
-                val gameInFront = fg == null || fg == gamePackage || fg == appContext.packageName
+                val gameInFront = fg == gamePackage
+                if (fg != gamePackage) {
+                    // Neither an unrelated foreground app nor an unverified/absent foreground may
+                    // accumulate frozen-screen or no-player time, or carry match authority across.
+                    frozenScreenWatch.reset(nowElapsed)
+                    playerDetectionWatch.reset()
+                    admittedGameplayInSession = false
+                }
                 val capture = CaptureService.instance
+                if (capture !== requestSource || fg != gamePackage) {
+                    frameExchange.invalidate()
+                    requested = null
+                }
+                // Idle recovery needs its own current pixels, not the age of an inference job.
+                if (capture != null && fg == gamePackage && now - lastIdleCheckMs >= idleIntervalMs) {
+                    val geometry = com.pyla.ai.capture.InputCoordinates.geometryGeneration
+                    val idle = capture.copyLatestFrame(idleBuffer)
+                    if (idle != null && idle.width > idle.height) {
+                        idleBuffer = idle.rgbBuffer
+                        lastIdleCheckMs = now
+                        val capturedAtMs = idle.capturedAtMs
+                        val idleGuard = {
+                            iteration.allows() && CaptureService.instance === capture &&
+                                geometry == com.pyla.ai.capture.InputCoordinates.geometryGeneration &&
+                                com.pyla.ai.input.InputService.foregroundPackage() == gamePackage &&
+                                capturedAtMs > 0L && SystemClock.elapsedRealtime() - capturedAtMs in 0L..2000L
+                        }
+                        if (idleGuard()) {
+                            val idleMat = PylaUtils.argbToRgbMat(idle.rgbBuffer, idle.width, idle.height)
+                            try {
+                                lobbyAutomator.checkForIdle(idleMat, idleGuard)
+                            } catch (t: Throwable) {
+                                DiagnosticLog.failure("engine", "idle_check", "threw", t)
+                            } finally { idleMat.release() }
+                        }
+                    }
+                }
                 if (capture == null) {
+                    frozenScreenWatch.reset(nowElapsed)
+                    playerDetectionWatch.reset()
                     if (!loggedNoCapture) {
                         DiagnosticLog.sample("engine.capture_unavailable", "phase=state_checker reason=service_absent", 30_000)
                         PylaLog.w(TAG, "state checker: CaptureService.instance is null"); loggedNoCapture = true
@@ -598,27 +707,63 @@ class BotEngine(
                     // Bind this observation to the lifecycle generation captured BEFORE the frame:
                     // an in-flight classification that straddled a Pause/Stop/session replacement
                     // can neither arm nor continue the Chaosdrop coins dismissal.
+                    val key = FrameExchange.Key(observationRevision, PhoneVisualCues.chaosObservationGeneration(),
+                        com.pyla.ai.capture.InputCoordinates.geometryGeneration)
+                    // A checker pass can finish before the next gameplay frame. Do not cancel
+                    // the outstanding request just because a nonblocking poll missed.
+                    val ticket = requested
+                    val eligible = loggedFirstFrame && (latestState == "unknown" || latestState == "match")
+                    val retain = eligible && ticket != null && ticket.key == key
+                    val delivery = ticket?.let { frameExchange.poll(it, keepWaiting = retain, nowMs = SystemClock.elapsedRealtime()) }?.takeIf { retain }
+                    requestSource = capture
+                    requested = when {
+                        !eligible -> null
+                        retain && ticket != null && frameExchange.active(ticket) -> ticket
+                        else -> frameExchange.request(key, SystemClock.elapsedRealtime())
+                    }
+                    if (!iteration.allows() || CaptureService.instance !== capture) continue
+                    if (com.pyla.ai.input.InputService.foregroundPackage() != gamePackage) continue
                     val chaosGeneration = PhoneVisualCues.chaosObservationGeneration()
-                    val copied = capture.copyLatestFrame(stateFrameBuffer)
-                    if (copied != null &&
-                        SystemClock.elapsedRealtime() - copied.capturedAtMs <= WindowController.FRAME_STALE_TIMEOUT_MS
+                    val shared = delivery?.takeIf {
+                        key.chaos == chaosGeneration && key.geometry == com.pyla.ai.capture.InputCoordinates.geometryGeneration &&
+                            SystemClock.elapsedRealtime() - it.frame.capturedAtMs in 0L..2000L
+                    }
+                    if (ticket != null) {
+                        val reason = when {
+                            !eligible -> "state"
+                            !retain -> "generation"
+                            shared != null -> "ready"
+                            delivery != null -> "expired_or_changed"
+                            requested === ticket -> "pending"
+                            else -> "invalidated"
+                        }
+                        DiagnosticLog.sample("vision.exchange", "shared=${shared != null} reason=$reason")
+                    }
+                    // Return to the ordinary checker cadence (including independent idle and
+                    // foreground checks). A pending read never supplies a screen observation.
+                    if (shared == null && retain && ticket != null && requested === ticket &&
+                        frameExchange.deferFallback(ticket, SystemClock.elapsedRealtime())) {
+                        DiagnosticLog.sample("vision.coalesce", "reader=active")
+                        Thread.sleep(100)
+                        continue
+                    }
+                    val copied = shared?.frame?.let {
+                        CaptureService.FrameCopy(it.width, it.height, it.argb, it.capturedAtMs)
+                    } ?: capture.copyLatestFrame(stateFrameBuffer)
+                    val recoveryAgeLimit = if (shared != null) 2000L else WindowController.FRAME_STALE_TIMEOUT_MS
+                    if (copied != null && copied.width > copied.height && copied.capturedAtMs > 0L &&
+                        SystemClock.elapsedRealtime() - copied.capturedAtMs in 0L..recoveryAgeLimit
                     ) {
+                        requested?.let { frameExchange.advancePast(it, copied.capturedAtMs) }
                         stateFrameBuffer = copied.rgbBuffer
                         lastStateCheckMs = now
                         if (!loggedFirstFrame) { PylaLog.p(TAG, "state checker received first frame ${copied.width}x${copied.height}"); loggedFirstFrame = true }
-                        val mat = PylaUtils.argbToRgbMat(copied.rgbBuffer, copied.width, copied.height)
-                        val observed = classifyAdmitted(mat, chaosGeneration, copied.capturedAtMs)
-                        // Snapshot the *previous* admitted evidence before this frame can overwrite
-                        // it. The recovery below is about a match that was positively admitted and
-                        // has since stopped producing detections, so it must be judged on what was
-                        // known before this (now unknown) classifier result was written.
-                        var priorAdmittedState: String? = null
-                        var priorObservationAtMs = 0L
-                        synchronized(stateLock) {
-                            priorAdmittedState = latestState
-                            priorObservationAtMs = latestObservationAtMs
+                        val observed = shared?.let { admitObservation(it.observation) } ?: run {
+                            val mat = PylaUtils.argbToRgbMat(copied.rgbBuffer, copied.width, copied.height)
+                            try { classifyAdmitted(mat, chaosGeneration, copied.capturedAtMs) }
+                            finally { mat.release() }
                         }
-                        if (!iteration.allows()) { mat.release(); continue }
+                        if (!iteration.allows()) continue
                         val state = observeState(observed, copied.capturedAtMs, expectedRevision = observationRevision) ?: "unknown"
                         BotStatus.frameCount++
                         if (state != lastLoggedState) {
@@ -626,58 +771,89 @@ class BotEngine(
                             PylaLog.p(TAG, "state transition: ${lastLoggedState ?: "<none>"} -> $state")
                             lastLoggedState = state
                         }
-                        if (now - lastIdleCheckMs >= idleIntervalMs) {
-                            lastIdleCheckMs = now
-                            // Bind this single reconnect to the current lifecycle epoch and carry the
-                            // guard, with the actual foreground + the original capture timestamp +
-                            // freshness, all the way to the non-replayable navigation queue. An
-                            // unsampled Pause->Resume, a stop, or a foreground loss denies it.
-                            val bound = iteration
-                            val idleGuard: () -> Boolean = run {
-                                val capturedAtMs = copied.capturedAtMs
-                                {
-                                    bound.allows() &&
-                                        com.pyla.ai.input.InputService.foregroundPackage() == gamePackage &&
-                                        capturedAtMs > 0L &&
-                                        SystemClock.elapsedRealtime() - capturedAtMs in 0L..WindowController.FRAME_STALE_TIMEOUT_MS
+                        // Both watchdogs consume only this fresh frame captured while the game
+                        // package is in front and the lifecycle request is still live.
+                        val watchElapsedMs = SystemClock.elapsedRealtime()
+                        val frameFresh = copied.capturedAtMs > 0L &&
+                            watchElapsedMs - copied.capturedAtMs in 0L..recoveryAgeLimit
+                        val playerEligible = fg == gamePackage && iteration.allows() &&
+                            playerRestartScreenAuthorized(
+                                admittedMatchInSession = admittedGameplayInSession,
+                                observedClassifier = observed,
+                                gameForeground = fg == gamePackage,
+                                frameFresh = frameFresh,
+                            )
+                        val freezeEligible = playerEligible && (state == "match" || state == "unknown")
+                        if (!freezeEligible) frozenScreenWatch.reset(watchElapsedMs)
+                        val frozenDue = freezeEligible &&
+                            frozenScreenWatch.update(copied.rgbBuffer, copied.width, copied.height, watchElapsedMs)
+                        val playerStale = playerDetectionWatch.update(
+                            if (::play.isInitialized) play.admittedPlayerAtMs / 1000.0 else 0.0,
+                            watchElapsedMs / 1000.0,
+                            playerEligible,
+                        )
+                        var recoveredThisIteration = false
+                        if (frozenDue) {
+                            recoveredThisIteration = true
+                            val actionWallMs = System.currentTimeMillis()
+                            val actionElapsedMs = SystemClock.elapsedRealtime()
+                            val foregroundNow = com.pyla.ai.input.InputService.foregroundPackage() == gamePackage
+                            val frameStillFresh = copied.capturedAtMs > 0L &&
+                                actionElapsedMs - copied.capturedAtMs in 0L..recoveryAgeLimit
+                            if (iteration.allows() && foregroundNow && frameStillFresh && admittedGameplayInSession && latestState == state) {
+                                val timeout = frozenScreenWatch.limitSeconds.toInt()
+                                PylaLog.w(TAG, "Screen unchanged for ${timeout}s -- Brawl Stars looks frozen, relaunching")
+                                BotStatus.action("Screen unchanged for ${timeout}s, relaunching Brawl Stars")
+                                if (iteration.allows() &&
+                                    com.pyla.ai.input.InputService.foregroundPackage() == gamePackage
+                                ) {
+                                    frameExchange.invalidate()
+                                    requested = null
+                                    if (GameLauncher.launch(appContext, gamePackage)) lastGameLaunchMs = actionWallMs
+                                    else DiagnosticLog.failure("engine", "frozen_screen", "game_launch_refused")
                                 }
-                            }
-                            try {
-                                lobbyAutomator.checkForIdle(mat, idleGuard)
-                            } catch (t: Throwable) {
-                                DiagnosticLog.failure("engine", "idle_check", "threw", t)
-                                PylaLog.w(TAG, "idle check: ${t.message}")
+                                resetRecoveryWatchdogs(actionElapsedMs)
+                            } else {
+                                // Guard denied (Pause/foreground change/menu): clear baseline, no launch.
+                                frozenScreenWatch.reset(actionElapsedMs)
                             }
                         }
-                        mat.release()
-                        if (now - lastNoDetectionsCheckMs >= noDetectionsCheckIntervalMs) {
+                        if (!recoveredThisIteration && now - lastNoDetectionsCheckMs >= noDetectionsCheckIntervalMs) {
                             lastNoDetectionsCheckMs = now
-                            // Fresh positively admitted Play evidence only. A known menu screen,
-                            // a stale observation or a startup/cached state cannot authorise this.
-                            val recoveryAllowed = staleRecoveryAuthorized(
-                                priorAdmittedState, priorObservationAtMs, observed,
-                                SystemClock.elapsedRealtime(),
-                            )
-                            // Bind a per-request lifecycle guard; a Pause/Stop before the effect
-                            // revokes it, and it is re-evaluated immediately before the relaunch.
-                            val recoveryGuard: () -> Boolean = { iteration.allows() }
-                            if (recoveryAllowed && ::play.isInitialized) {
-                                val t = System.currentTimeMillis() / 1000.0
-                                val stale = play.timeSinceDetections.values.any {
-                                    t - it > NO_DETECTIONS_ACTION_THRESHOLD_SEC
-                                }
-                                if (stale && recoveryGuard()) {
-                                    val timeout = NO_DETECTIONS_ACTION_THRESHOLD_SEC.toInt()
-                                    PylaLog.w(TAG, "No detections for ${timeout}s in match, reopening Brawl Stars")
-                                    BotStatus.action("No detections for ${timeout}s, reopening Brawl Stars")
-                                    if (recoveryGuard()) {
-                                        if (GameLauncher.launch(appContext, gamePackage)) lastGameLaunchMs = now
+                            if (playerStale && iteration.allows()) {
+                                val actionWallMs = System.currentTimeMillis()
+                                val actionElapsedMs = SystemClock.elapsedRealtime()
+                                val actionSec = actionElapsedMs / 1000.0
+                                val foregroundNow = com.pyla.ai.input.InputService.foregroundPackage() == gamePackage
+                                val frameStillFresh = copied.capturedAtMs > 0L &&
+                                    actionElapsedMs - copied.capturedAtMs in 0L..recoveryAgeLimit
+                                val authorized = playerRestartScreenAuthorized(
+                                    admittedMatchInSession = admittedGameplayInSession,
+                                    observedClassifier = observed,
+                                    gameForeground = foregroundNow,
+                                    frameFresh = frameStillFresh,
+                                )
+                                val unseen = playerDetectionWatch.unseenSeconds(actionSec)
+                                if (authorized && unseen >= playerDetectionWatch.limitSeconds &&
+                                    ::play.isInitialized && actionSec - play.admittedPlayerAtMs / 1000.0 >= playerDetectionWatch.limitSeconds) {
+                                    val timeout = playerDetectionWatch.limitSeconds.toInt()
+                                    PylaLog.w(TAG, "No player detected for ${unseen.toInt()}s (limit ${timeout}s) -- reopening Brawl Stars")
+                                    BotStatus.action("No player detected for ${timeout}s, reopening Brawl Stars")
+                                    if (iteration.allows() &&
+                                        com.pyla.ai.input.InputService.foregroundPackage() == gamePackage
+                                    ) {
+                                        frameExchange.invalidate()
+                                        requested = null
+                                        if (GameLauncher.launch(appContext, gamePackage)) lastGameLaunchMs = actionWallMs
                                         else DiagnosticLog.failure("engine", "no_detections", "game_launch_refused")
                                     }
-                                    for (k in play.timeSinceDetections.keys) play.timeSinceDetections[k] = t
+                                    resetRecoveryWatchdogs(actionElapsedMs)
                                 }
                             }
                         }
+                    } else {
+                        frozenScreenWatch.reset(nowElapsed)
+                        playerDetectionWatch.reset()
                     }
                 }
             } catch (t: Throwable) {
@@ -688,6 +864,11 @@ class BotEngine(
         }
     }
 
+
+    private fun resetRecoveryWatchdogs(nowElapsedMs: Long) {
+        frozenScreenWatch.reset(nowElapsedMs)
+        playerDetectionWatch.reset()
+    }
 
     internal fun gameWatchdog(now: Long) {
         // Bind a per-iteration lifecycle request; Pause/Stop (and non-ownership) deny it. A boolean
@@ -714,12 +895,117 @@ class BotEngine(
         }
     }
 
+    private var playDeadlineMs = 0L
+
+    private fun usableLobbyFrame(frame: FrameSnapshot): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        return frame.capturedAtMs > 0L && frame.capturedAtMs <= now &&
+            now - frame.capturedAtMs <= WindowController.FRAME_STALE_TIMEOUT_MS &&
+            frame.width > 0 && frame.height > 0 &&
+            frame.argb.size.toLong() == frame.width.toLong() * frame.height
+    }
+
+    private fun awaitNextDistinctFrame(afterCapturedAtMs: Long, deadlineMs: Long): FrameSnapshot? {
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            if (instance !== this || stopRequested.get() || paused.get()) return null
+            val now = SystemClock.elapsedRealtime()
+            val frame = windowController.getLatestFrame().first
+            if (frame != null && frame.capturedAtMs > afterCapturedAtMs &&
+                frame.capturedAtMs <= now &&
+                now - frame.capturedAtMs <= WindowController.FRAME_STALE_TIMEOUT_MS &&
+                frame.width > 0 && frame.height > 0 &&
+                frame.argb.size.toLong() == frame.width.toLong() * frame.height) return frame
+            try { Thread.sleep(LOBBY_PAIR_POLL_MS) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Fresh positive lobby pair acquired on demand, independent of the slow main-loop cadence.
+     *
+     * A single cached `"lobby"` transition is not sufficient: on the slow VMOS baseline the loop
+     * ran ~4.8 s against a 3 s freshness budget, so every cached lobby admission expired before
+     * dispatch and PLAY was never sent. This captures two distinct fresh frames, requires BOTH
+     * to classify positively as `lobby` (never `unknown`), then admits that exact pair through the
+     * existing [GameStateAuthority] via [observeState]. No bypass: the caller's existing
+     * NavigationAuthority guard, freshness and foreground checks still decide the PLAY press.
+     */
+    private fun confirmFreshLobbyStart(): Boolean {
+        val request = sessionAuthority.beginRequest() ?: return false
+        val revision = synchronized(stateLock) { stateRevision }
+        val geometry = com.pyla.ai.capture.InputCoordinates.geometryGeneration
+        fun live() = request.allows() && instance === this && !paused.get() && !stopRequested.get() &&
+            geometry == com.pyla.ai.capture.InputCoordinates.geometryGeneration &&
+            com.pyla.ai.input.InputService.foregroundPackage() == gamePackage && latestState != "match"
+        val gate = LobbyAutoStartGate()
+        var after = 0L
+        repeat(MAX_LOBBY_START_PAIR_ATTEMPTS + 1) {
+            if (!live()) return false
+            val frame = awaitNextDistinctFrame(after, SystemClock.elapsedRealtime() + LOBBY_PAIR_CAPTURE_WAIT_MS)
+                ?: return false
+            if (!live() || !usableLobbyFrame(frame)) return false
+            after = frame.capturedAtMs
+            val (x, y) = com.pyla.ai.capture.InputCoordinates.press("proceed")
+            if (!LobbyAutoStartGate.visiblePlay(frame.argb, frame.width, frame.height, x, y)) {
+                DiagnosticLog.sample("navigation.denied", "phase=play_start reason=button_missing", 3000)
+                return false
+            }
+            val mat = PylaUtils.frameToMat(frame)
+            val controls = try { StateFinder.lobbyControlsVisible(mat) } finally { mat.release() }
+            if (!controls || !live()) return false
+            val ticket = gate.observe(LobbyAutoStartGate.Observation("lobby", after, frame.width, frame.height),
+                SystemClock.elapsedRealtime()) ?: return@repeat
+            observeState("lobby", ticket.firstAtMs, expectedRevision = revision)
+            val admitted = observeState("lobby", ticket.secondAtMs, expectedRevision = revision)
+            val now = SystemClock.elapsedRealtime()
+            if (admitted == "lobby" && live() && latestState == "lobby" &&
+                latestObservationAtMs >= ticket.secondAtMs && gate.allows(ticket, now, frame.width, frame.height)) {
+                playDeadlineMs = ticket.firstAtMs + LobbyAutoStartGate.MAX_AGE_MS
+                return true
+            }
+        }
+        return false
+    }
+
     private fun mainLoop() {
+        VisionScheduling.enter()
         var pickedFirstBrawler = false
         var firstFrame = true
         var loggedWaitingForGame = false
         var seenRealState = false
         var loggedWaitingForLoad = false
+
+        fun prepareFirstLobby(): Boolean {
+            val first = stageManager.brawlersPickData.firstOrNull()
+            if (first == null) {
+                PylaLog.w(TAG, "Empty queue -- stopping")
+                stop("empty_queue")
+                return false
+            }
+            pickedFirstBrawler = true
+            // Game is loaded and idle in the lobby: measure inference settings now.
+            try { if (::play.isInitialized) play.tuneInference() } catch (t: Throwable) {
+                DiagnosticLog.failure("engine", "tune", "threw", t)
+            }
+            stageManager.updateTrophyObserver()
+            val autoPick = toBool(first["automatically_pick"], false)
+            PylaLog.p(TAG, "First lobby reached: brawler=${first["brawler"]} automatically_pick=$autoPick")
+            if (autoPick) {
+                val nextBrawler = first["brawler"].toString()
+                PylaLog.p(TAG, "Picking brawler automatically: $nextBrawler")
+                BotStatus.action("Picking brawler: $nextBrawler")
+                val result = lobbyAutomator.selectBrawler(nextBrawler)
+                PylaLog.p(TAG, "Brawler selection result: $result")
+                if (result != "success") throw BrawlerSelectionFailedException(result)
+            } else {
+                PylaLog.p(TAG, "Auto-pick is off, using the brawler currently selected in game")
+            }
+            return true
+        }
+        val rewardHint = RewardReadHint()
         while (!stopRequested.get()) {
             if (instance !== this) return
             if (paused.get()) {
@@ -727,11 +1013,20 @@ class BotEngine(
                 continue
             }
             val fg = com.pyla.ai.input.InputService.foregroundPackage()
-            if (fg != null && fg != gamePackage && fg != appContext.packageName) {
+            if (fg != gamePackage) {
                 if (!loggedWaitingForGame) {
                     PylaLog.p(TAG, "main loop idle: waiting for $gamePackage in foreground (current=$fg)")
                     BotStatus.action("Waiting for Brawl Stars (foreground: $fg)")
                     loggedWaitingForGame = true
+                    frameExchange.invalidate()
+                    synchronized(stateLock) {
+                        stateRevision++
+                        stateAuthority.invalidate(SystemClock.elapsedRealtime())
+                        BotStatus.currentState = "unknown"
+                    }
+                    play.gameplayEvidence.reset()
+                    play.resetCombat()
+                    stageManager.invalidateNavigation()
                 }
                 try { if (::windowController.isInitialized) windowController.releaseMovement() } catch (_: Throwable) {}
                 try { Thread.sleep(250) } catch (_: InterruptedException) {}
@@ -748,8 +1043,11 @@ class BotEngine(
                 // Captured BEFORE the screenshot so a classification that straddled a Pause/Stop is
                 // bound to (and rejected by) the superseded Chaosdrop lifecycle generation.
                 val chaosGeneration = PhoneVisualCues.chaosObservationGeneration()
+                val exchangeKey = FrameExchange.Key(observationRevision, chaosGeneration,
+                    com.pyla.ai.capture.InputCoordinates.geometryGeneration)
                 val frame = windowController.screenshot()
-                if (!iteration.allows()) continue
+                if (!iteration.allows() || com.pyla.ai.input.InputService.foregroundPackage() != gamePackage) continue
+                if (frame.width <= frame.height) { Thread.sleep(100); continue }
                 DiagnosticLog.sample("capture.frame", "age_ms=${frame.ageMs()} size=${frame.width}x${frame.height}")
                 if (firstFrame) {
                     firstFrame = false; startTimeMs = System.currentTimeMillis()
@@ -759,10 +1057,18 @@ class BotEngine(
 
                 var state = latestState
                 if (state == null) { Thread.sleep(50); continue }
-                if (state != "match" && state != "unknown") {
+                val probeOnly = rewardHint.preferMenu(state)
+                if (probeOnly || (state != "match" && state != "unknown")) {
                     val currentMat = PylaUtils.frameToMat(frame)
-                    val observedNow = try { classifyAdmitted(currentMat, chaosGeneration, frame.capturedAtMs) } finally { currentMat.release() }
+                    val observedNow = try { admitObservation(play.readMenuFrame(currentMat, chaosGeneration, frame.capturedAtMs)) } finally { currentMat.release() }
+                    rewardHint.observed(observedNow)
                     state = observeState(observedNow, frame.capturedAtMs, expectedRevision = observationRevision) ?: "unknown"
+                    // A hint can only schedule a new independent observation. Never enter
+                    // a stage or issue input from this extra probe; re-read on the next tick.
+                    if (probeOnly) {
+                        windowController.releaseMovement()
+                        continue
+                    }
                 }
                 if (state != "match" && state != "unknown" &&
                     SystemClock.elapsedRealtime() - latestObservationAtMs > 3_000L) {
@@ -788,30 +1094,7 @@ class BotEngine(
                 }
 
                 if (state == "lobby" && !pickedFirstBrawler) {
-                    val first = stageManager.brawlersPickData.firstOrNull()
-                    if (first == null) {
-                        PylaLog.w(TAG, "Empty queue -- stopping")
-                        stop("empty_queue")
-                        return
-                    }
-                    pickedFirstBrawler = true
-                    // Game is loaded and idle in the lobby: measure inference settings now.
-                    try { if (::play.isInitialized) play.tuneInference() } catch (t: Throwable) {
-                        DiagnosticLog.failure("engine", "tune", "threw", t)
-                    }
-                    stageManager.updateTrophyObserver()
-                    val autoPick = toBool(first["automatically_pick"], false)
-                    PylaLog.p(TAG, "First lobby reached: brawler=${first["brawler"]} automatically_pick=$autoPick")
-                    if (autoPick) {
-                        val nextBrawler = first["brawler"].toString()
-                        PylaLog.p(TAG, "Picking brawler automatically: $nextBrawler")
-                        BotStatus.action("Picking brawler: $nextBrawler")
-                        val result = lobbyAutomator.selectBrawler(nextBrawler)
-                        PylaLog.p(TAG, "Brawler selection result: $result")
-                        if (result != "success") throw BrawlerSelectionFailedException(result)
-                    } else {
-                        PylaLog.p(TAG, "Auto-pick is off, using the brawler currently selected in game")
-                    }
+                    if (!prepareFirstLobby()) return
                 }
 
                 if (runForMinutes > 0 && !inCooldown) {
@@ -837,11 +1120,26 @@ class BotEngine(
                     if (brawler == null) { Thread.sleep(50); continue }
                     val mat = PylaUtils.frameToMat(frame)
                     val t0 = System.currentTimeMillis()
+                    var playReportedLobby = false
                     try {
-                        play.main(mat, brawler, state, frame.capturedAtMs) { newState ->
-                            observeState(newState, frame.capturedAtMs, gameplay = true)
+                        frameExchange.reading(exchangeKey, frame.capturedAtMs)
+                        play.main(mat, brawler, state, frame.capturedAtMs, chaosGeneration, { raw ->
+                            // Positive menus may revoke the Chaos epoch. Wake the checker for a
+                            // fresh independent scan rather than forwarding a revoked observation.
+                            if (iteration.allows()) {
+                                rewardHint.observed(raw.state)
+                                if (raw.state == "unknown") {
+                                    val offered = frameExchange.publish(exchangeKey, frame, raw, SystemClock.elapsedRealtime())
+                                    frameExchange.finished(exchangeKey, frame.capturedAtMs)
+                                    DiagnosticLog.sample("vision.offer", "accepted=$offered age_ms=${frame.ageMs()}")
+                                } else frameExchange.invalidate()
+                            }
+                        }) { newState ->
+                            observeState(newState, frame.capturedAtMs, gameplay = true, expectedRevision = observationRevision)
+                            if (LobbyAutoStartGate.isPositive(newState)) playReportedLobby = true
                         }
                     } finally {
+                        frameExchange.finished(exchangeKey, frame.capturedAtMs)
                         mat.release()
                     }
                     matchLoopMs += System.currentTimeMillis() - t0
@@ -859,6 +1157,34 @@ class BotEngine(
                             telemetryCycle, completedAtMs,
                             frameAgeMs = (completedAtMs - frame.capturedAtMs).takeIf { it >= 0L },
                         )
+                    }
+                    if (playReportedLobby) {
+                        // Play's existing classifier callback positively observed the lobby on this
+                        // frame. That is the trigger to acquire a fresh positive pair now, inside
+                        // this iteration, instead of waiting for a cached transition that expires
+                        // between slow ~4.8 s loops. Unknown alone never reaches this branch.
+                        if (!iteration.allows()) continue
+                        if (!pickedFirstBrawler) {
+                            if (toBool(stageManager.brawlersPickData.firstOrNull()?.get("automatically_pick"), false) && !confirmFreshLobbyStart()) {
+                                BotStatus.publish(RuntimeState.UNKNOWN, VerificationPhase.VERIFY_STATE, false)
+                                continue
+                            }
+                            if (!prepareFirstLobby()) return
+                        }
+                        if (!iteration.allows() || stopRequested.get() || paused.get()) continue
+                        play.resetCombat()
+                        windowController.releaseMovement()
+                        BotStatus.publish(
+                            RuntimeState.fromClassifier(LobbyAutoStartGate.POSITIVE_STATE),
+                            VerificationPhase.VERIFIED, true,
+                        )
+                        PylaLog.p(TAG, "main loop: lobby candidate, requesting control verification")
+                        try {
+                            stageManager.doState(LobbyAutoStartGate.POSITIVE_STATE)
+                        } catch (t: Throwable) {
+                            DiagnosticLog.failure("engine", "stage_dispatch", "threw", t)
+                            throw t
+                        }
                     }
                 } else if (state != "match_making") {
                     play.resetCombat()

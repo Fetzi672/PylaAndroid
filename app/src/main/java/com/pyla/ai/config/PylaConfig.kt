@@ -23,7 +23,8 @@ object PylaConfig {
 
     fun load(relative: String): TomlLite {
         return cache.computeIfAbsent(relative) {
-            TomlLite.parse(resolve(relative))
+            val parsed = TomlLite.parse(resolve(relative))
+            if (relative == "cfg/lobby_config.toml") parsed.withRewardRegions() else parsed
         }
     }
 

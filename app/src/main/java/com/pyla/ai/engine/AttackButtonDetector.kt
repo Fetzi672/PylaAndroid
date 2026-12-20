@@ -100,9 +100,15 @@ object AttackButtonDetector {
     internal fun detectForCalibration(
         image: org.opencv.core.Mat,
         templateMatcher: (org.opencv.core.Mat) -> TemplateControlResult,
+    ): AttackButtonPoint? = calibrationWithBaseline(image) { mat, _ -> templateMatcher(mat) }
+
+    internal fun calibrationWithBaseline(image: org.opencv.core.Mat,
+        templateMatcher: (org.opencv.core.Mat, Boolean) -> TemplateControlResult,
     ): AttackButtonPoint? {
         var template: TemplateControlResult? = null
-        val merged = detectForAttack(image, controlQuadrantOnly = true) { templateMatcher(it).also { result -> template = result } }
+        val merged = mergeCurrent(image, true) { mat, present ->
+            templateMatcher(mat, present).also { result -> template = result }
+        }
         if (merged == null) return null
         when (latestTrace.get()?.outcome) {
             AttackRecognitionOutcome.TEMPLATE_POINT,
@@ -131,6 +137,10 @@ object AttackButtonDetector {
         image: org.opencv.core.Mat,
         controlQuadrantOnly: Boolean = false,
         templateMatcher: (org.opencv.core.Mat) -> TemplateControlResult,
+    ): AttackButtonPoint? = mergeCurrent(image, controlQuadrantOnly) { mat, _ -> templateMatcher(mat) }
+
+    private fun mergeCurrent(image: org.opencv.core.Mat, controlQuadrantOnly: Boolean,
+        templateMatcher: (org.opencv.core.Mat, Boolean) -> TemplateControlResult,
     ): AttackButtonPoint? {
         latestTrace.set(null)
         val baselinePoint = detect(image, controlQuadrantOnly)
@@ -139,7 +149,7 @@ object AttackButtonDetector {
         if (TemplateAttackControlMerge.vetoesTemplate(baseline.outcome)) return null
         val templateStarted = System.nanoTime()
         val template = try {
-            templateMatcher(image)
+            templateMatcher(image, baselinePoint != null)
         } catch (_: Exception) {
             TemplateControlResult(
                 status = TemplateControlStatus.ERROR,

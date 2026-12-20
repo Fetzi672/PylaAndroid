@@ -28,11 +28,13 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
@@ -258,6 +260,40 @@ fun PlaystylesScreen(
 
         PylaCard {
             SectionHeader(Icons.Default.GridView, "Brawler queue", PylaColors.Yellow)
+            var boWarningDismissed by remember { mutableStateOf(false) }
+            if (BoSelectionWarning.shouldShow(queue.map { it.brawler }, dismissed = boWarningDismissed)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PylaColors.Yellow.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                        .border(1.dp, PylaColors.Yellow.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Default.Warning, null, tint = PylaColors.Yellow, modifier = Modifier.size(18.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            BoSelectionWarning.TITLE,
+                            color = PylaColors.TextHigh,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                        )
+                        Text(BoSelectionWarning.MESSAGE, color = PylaColors.TextMed, fontSize = 12.sp)
+                    }
+                    IconButton(
+                        onClick = { boWarningDismissed = true },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = BoSelectionWarning.DISMISS_LABEL,
+                            tint = PylaColors.TextMed,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
             queue.forEachIndexed { index, entry ->
                 QueueEntryCard(
                     entry = entry,

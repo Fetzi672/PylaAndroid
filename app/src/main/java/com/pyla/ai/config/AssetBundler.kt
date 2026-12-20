@@ -23,7 +23,7 @@ object AssetBundler {
         if (versionFile.exists() && versionFile.readText().trim().toIntOrNull() == ASSETS_VERSION) {
             // Retained install: the global asset version stays at 8 on purpose, so a user's
             // configuration, imported playstyles and settings are never overwritten. Only the
-            // single managed brawler catalog is reconciled with the bytes in this APK.
+            // managed assets are reconciled with this APK.
             syncBrawlerCatalog(context, rootDir)
             syncTerrainModel(context, rootDir)
             return rootDir
@@ -47,6 +47,7 @@ object AssetBundler {
     }
 
     private fun syncTerrainModel(context: Context, rootDir: File) {
+        V16Assets.prepare(rootDir) { context.assets.open("pyla/$it") }
         val model = "pyla/models/tileDetector.onnx"
         val metadata = "pyla/models/tileDetector.json"
         try {

@@ -35,7 +35,6 @@ class CaptureService : Service() {
     private val frameLock = ReentrantLock()
     private var latest: Frame? = null
     @Volatile private var latestTimestampMs: Long = 0
-    private var rowScratch = ByteArray(0)
 
     private var width = 1280
     private var height = 720
@@ -116,7 +115,12 @@ class CaptureService : Service() {
         }
     }
 
-    private val imageListener = ImageReader.OnImageAvailableListener { reader ->
+    private val imageListener = ImageReader.OnImageAvailableListener { reader -> consumeFrame(reader) }
+
+    // Reader lifetime, not just the destination array, must be serialized with close/resize.
+    @Synchronized
+    private fun consumeFrame(reader: ImageReader) {
+        if (reader !== imageReader || projection == null) return
         val image: Image? = try {
             reader.acquireLatestImage()
         } catch (t: Throwable) {
@@ -125,9 +129,14 @@ class CaptureService : Service() {
         }
         if (image != null) {
             try {
-                if (image.width == width && image.height == height) handleImage(image)
-                else DiagnosticLog.sample("capture.frame_ignored", "reason=size_mismatch", 10_000)
-            } finally { image.close() }
+                image.use {
+                    if (image.width == width && image.height == height) handleImage(image)
+                    else DiagnosticLog.sample("capture.frame_ignored", "reason=size_mismatch", 10_000)
+                }
+            } catch (e: RuntimeException) {
+                frameLock.withLock { latest = null; latestTimestampMs = 0 }
+                DiagnosticLog.failure("capture", "frame_read", "invalid_image", e)
+            }
         }
     }
 
@@ -159,6 +168,7 @@ class CaptureService : Service() {
     }
 
     /** Re-reads the display geometry and follows it. Safe to call repeatedly. */
+    @Synchronized
     private fun syncDisplayGeometry() {
         if (projection == null) return
         val (rw, rh) = realDisplaySize()
@@ -200,6 +210,7 @@ class CaptureService : Service() {
 
     private fun applySize(w: Int, h: Int) {
         if ((w == width && h == height) || projection == null) return
+        ScreenRecording.stop()
         Log.i(TAG, "Display rotated: capture ${width}x${height} -> ${w}x${h}")
         width = w; height = h
         val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
@@ -222,6 +233,7 @@ class CaptureService : Service() {
         InputCoordinates.setCaptureSize(w, h)
     }
 
+    @Synchronized
     private fun startCapture(resultCode: Int, data: Intent, w: Int, h: Int) {
         stopCapture()
         val (rw, rh) = realDisplaySize()
@@ -235,7 +247,8 @@ class CaptureService : Service() {
         @Suppress("DEPRECATION")
         projection = mgr.getMediaProjection(resultCode, data).also { p ->
             p.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
+                override fun onStop() = synchronized(this@CaptureService) {
+                    if (projection !== p) return@synchronized
                     DiagnosticLog.event("capture.projection_stopped", "size=${width}x$height")
                     Log.w(TAG, "MediaProjection stopped")
                     try { stopCapture() } finally {
@@ -269,39 +282,15 @@ class CaptureService : Service() {
 
     private fun handleImage(image: Image) {
         val plane = image.planes[0]
-        val buf = plane.buffer
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
-        val expected = width * height
+        val acquiredAt = SystemClock.elapsedRealtime()
         frameLock.withLock {
-            var frame = latest
-            if (frame == null || frame.width != width || frame.height != height) {
-                frame = Frame(width, height, IntArray(expected))
-                latest = frame
-            }
-            val out = frame.rgbBuffer
-            if (rowStride == width * 4 && pixelStride == 4) {
-                buf.order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(out, 0, expected)
-            } else {
-                if (rowScratch.size < rowStride) rowScratch = ByteArray(rowStride)
-                var pos = 0
-                for (row in 0 until height) {
-                    buf.position(row * rowStride)
-                    val bytesRead = rowStride.coerceAtMost(buf.remaining())
-                    buf.get(rowScratch, 0, bytesRead)
-                    var off = 0
-                    for (x in 0 until width) {
-                        if (off + 2 >= bytesRead) break
-                        out[pos++] = (rowScratch[off].toInt() and 0xFF) or
-                            ((rowScratch[off + 1].toInt() and 0xFF) shl 8) or
-                            ((rowScratch[off + 2].toInt() and 0xFF) shl 16) or
-                            (if (off + 3 < bytesRead) (rowScratch[off + 3].toInt() and 0xFF) shl 24 else -0x1000000)
-                        off += pixelStride
-                    }
-                    if (pos >= expected) break
-                }
-            }
-            latestTimestampMs = SystemClock.elapsedRealtime()
+            val frame = latest?.takeIf { it.width == width && it.height == height }
+                ?: Frame(width, height, IntArray(width * height))
+            // Fail closed even if an OEM invalidates a buffer halfway through the copy.
+            latest = null
+            RgbaFrame.copy(plane.buffer, width, height, plane.rowStride, plane.pixelStride, frame.rgbBuffer)
+            latest = frame
+            latestTimestampMs = acquiredAt
         }
     }
 
@@ -318,6 +307,7 @@ class CaptureService : Service() {
 
     @Synchronized
     private fun stopCapture() {
+        ScreenRecording.stop()
         handler.removeCallbacks(geometryPoll)
         try {
             (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)

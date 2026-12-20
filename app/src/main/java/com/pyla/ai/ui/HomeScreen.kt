@@ -78,15 +78,23 @@ fun HomeScreen(
     val context = LocalContext.current
     var accessibility by remember { mutableStateOf(accessibilityEnabled()) }
     var running by remember { mutableStateOf(BotStatus.engineRunning) }
+    var paused by remember { mutableStateOf(BotStatus.enginePaused) }
     var lastError by remember { mutableStateOf(BotStatus.lastError) }
-    var statusTick by remember { mutableStateOf(0) }
+    var currentState by remember { mutableStateOf(BotStatus.currentState) }
+    var captureSize by remember { mutableStateOf(BotStatus.captureSize) }
+    var frameCount by remember { mutableStateOf(BotStatus.frameCount) }
+    var lastAction by remember { mutableStateOf(BotStatus.lastAction) }
 
     LaunchedEffect(Unit) {
         while (true) {
             running = BotStatus.engineRunning
             lastError = BotStatus.lastError
+            paused = BotStatus.enginePaused
+            currentState = BotStatus.currentState
+            captureSize = BotStatus.captureSize
+            frameCount = BotStatus.frameCount
+            lastAction = BotStatus.lastAction
             accessibility = accessibilityEnabled()
-            statusTick++
             delay(400)
         }
     }
@@ -133,7 +141,7 @@ fun HomeScreen(
 
         // Status card
         PylaCard {
-            val stateColor = when (BotStatus.currentState) {
+            val stateColor = when (currentState) {
                 "lobby" -> PylaColors.Green
                 "match" -> PylaColors.Yellow
                 "" -> PylaColors.TextLow
@@ -150,10 +158,10 @@ fun HomeScreen(
                     Icon(Icons.Default.Speed, null, tint = stateColor, modifier = Modifier.size(20.dp))
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(BotStatus.currentState.ifEmpty { "Idle" }, style = titleMedium(), color = stateColor)
+                    Text(currentState.ifEmpty { if (running) "Starting…" else "Idle" }, style = titleMedium(), color = stateColor)
                     Text(
-                        if (running) "Running" else "Stopped",
-                        color = if (running) PylaColors.Green else PylaColors.TextLow,
+                        if (paused) "Paused" else if (running) "Running" else "Stopped",
+                        color = if (paused) PylaColors.Yellow else if (running) PylaColors.Green else PylaColors.TextLow,
                         fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
                     )
                 }
@@ -188,7 +196,7 @@ fun HomeScreen(
         Row(verticalAlignment = Alignment.Top) {
             Box(Modifier.weight(1f)) {
                 PrimaryButton(
-                    label = if (running) "Running…" else "Start bot",
+                    label = if (paused) "Paused" else if (running) "Running…" else "Start bot",
                     icon = Icons.Default.PlayArrow,
                     accent = PylaColors.Green,
                     enabled = assetsReady && accessibility && !running,
@@ -222,9 +230,9 @@ fun HomeScreen(
         // Session info
         PylaCard {
             SectionHeader(Icons.Default.Speed, "Session", PylaColors.Blue)
-            KeyValueRow("Capture", BotStatus.captureSize.ifBlank { "not started" })
-            KeyValueRow("Frames", "${BotStatus.frameCount}")
-            KeyValueRow("Last action", BotStatus.lastAction.ifBlank { "none" }, PylaColors.TextHigh)
+            KeyValueRow("Capture", captureSize.ifBlank { "not started" })
+            KeyValueRow("Frames", "$frameCount")
+            KeyValueRow("Last action", lastAction.ifBlank { "none" }, PylaColors.TextHigh)
             if (lastError.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
                 Text(lastError, color = PylaColors.Red, fontFamily = FontFamily.Monospace, fontSize = 11.sp)

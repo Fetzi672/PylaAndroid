@@ -6,6 +6,54 @@ import java.io.File
 
 /** Source-wiring checks only. Native callback timings are not physical game-effect proof. */
 class PipelineDiagnosticWiringTest {
+    @Test fun stageCpuAndWallBoundariesStayAligned() {
+        val s = source("engine/StateFinder").substringAfter("private fun classifyScreen(")
+        for (stage in listOf("results", "video", "chaos", "drops", "menus")) {
+            assertTrue(s.contains("val ${stage}At = System.nanoTime()\n        val ${stage}Cpu = android.os.Debug.threadCpuTimeNanos()"))
+        }
+        assertTrue(s.contains("listOf(cpu, resultsCpu, videoCpu, chaosCpu, dropsCpu, menusCpu, endCpu)"))
+        assertTrue(s.contains("stages_cpu_ms="))
+    }
+
+    @Test fun controllerCannotBeClassifiedAsGame() {
+        val engine = source("engine/BotEngine")
+        assertTrue(engine.contains("val gameInFront = fg == gamePackage"))
+        assertTrue(engine.substringAfter("private fun mainLoop()").contains("if (fg != gamePackage)"))
+        assertTrue(engine.substringAfter("private fun gameplayInputAllowed").substringBefore("private fun observeState").contains("foregroundPackage() == gamePackage"))
+        assertFalse(engine.contains("val gameInFront = fg == null"))
+    }
+
+    @Test fun recoveryRemainsIndependentWhileCalibrationRequiresSeparateTicks() {
+        val state = source("engine/BotEngine")
+        assertFalse(state.contains("frameExchange.await("))
+        assertTrue(state.contains("capture.copyLatestFrame(idleBuffer)"))
+        assertTrue(state.contains("lobbyAutomator.checkForIdle(idleMat, idleGuard)"))
+        val play = source("engine/Play")
+        assertFalse(play.contains("confirmAttackControl("))
+        val learning = play.substringAfter("val diagnosticControlStarted").substringBefore("private fun maybeReportObservedState")
+        assertFalse(learning.contains("getLatestFrame()"))
+        assertFalse(learning.contains("windowController.screenshot()"))
+        assertEquals(1, learning.split("SavedAttackButtonCalibration.observeTemplate(").size - 1)
+        assertTrue(learning.contains("calibrationLease, attackPoint, capturedAtMs, monotonicNowMs()"))
+    }
+
+    @Test fun changingEntityTiersNeverReconfiguresProcessWideOpenCvDuringClassification() {
+        val app = source("PylaApp")
+        assertFalse(source("engine/Detect").contains("Core.setNumThreads("))
+        assertTrue(app.indexOf("Core.setNumThreads(1)") > app.indexOf("OpenCVLoader.initLocal()"))
+        assertFalse(source("engine/BotEngine").contains("Process.THREAD_PRIORITY_BACKGROUND"))
+    }
+
+    @Test fun unsavedCalibrationCannotBlockMovementOrAuthorizeThisTick() {
+        val s = source("engine/Play").substringAfter("fun main(").substringBefore("private fun maybeReportObservedState")
+        val apply = s.indexOf("applyPlaystyleOutcome(")
+        assertTrue(apply > 0)
+        assertTrue(s.indexOf("locateAttackButton(frame)") > apply)
+        assertEquals(1, s.split("locateAttackButton(").size - 1)
+        assertTrue(s.substringBefore("applyPlaystyleOutcome(").contains("attackButtonEvidence.observe(savedAttackPoint,"))
+        assertTrue(s.substringAfter("applyPlaystyleOutcome(").contains("SavedAttackButtonCalibration.current(calibrationLease)"))
+    }
+
     private fun source(name: String): String = sequenceOf(
         File("src/main/java/com/pyla/ai/$name.kt"), File("app/src/main/java/com/pyla/ai/$name.kt")
     ).first { it.isFile }.readText()

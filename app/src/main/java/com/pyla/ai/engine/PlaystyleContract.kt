@@ -132,3 +132,10 @@ object PlaystyleContract {
         return minOf(1.0, abs(limit) / abs(delta))
     }
 }
+/** Diagnostic only; the strategy owns the actual engagement decision. */
+internal fun targetBand(distance: Double?, range: Int): String = when {
+    distance == null -> "NONE"
+    !distance.isFinite() || distance < 0 || range <= 0 -> "INVALID"
+    distance <= range -> "IN_RANGE"
+    else -> "OUTSIDE"
+}
