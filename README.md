@@ -1,91 +1,94 @@
-<img src="ic_launcher_logo.png" width="150" height="150">
+# ![PylaAndroid](docs/pyla-banner.png)
 
-# PylaAndroid
+<p align="center">
+  <strong>On-device automation for Brawl Stars</strong><br>
+  Android 8.0+ &nbsp;·&nbsp; No root &nbsp;·&nbsp; No ADB
+</p>
 
-PylaAndroid is an on-device PylaAI port for Android — no root and no ADB required.
+<p align="center">
+  <a href="#quick-start">Start</a> ·
+  <a href="#floating-controls">Controls</a> ·
+  <a href="#playstyles">Playstyles</a> ·
+  <a href="#troubleshooting">Help</a> ·
+  <a href="#build-from-source">Build</a>
+</p>
 
-Every PylaAI file such as `play.py` or `trophy_observer.py` is fully rewritten in Kotlin as `Play.kt`, `TrophyObserver.kt` and the others.
+PylaAndroid is a Kotlin port of **PylaAI**. It reads the game screen on your device and uses Android accessibility gestures to move, aim and attack. Set up your playstyle and brawler queue in the app, then use the floating menu to pause, resume or stop a session.
 
-# Development status
+> **Current status · v4.1.1** — Supervise every session. Movement and brawler selection can be unreliable. After a reward, the bot may keep tapping unfamiliar screens for up to 45 seconds. [Known issues](docs/KNOWN_ISSUES.md)
 
-**STABLE.** This is not a finished product and it is **not a guarantee of unattended gameplay** on any phone. Expect bugs, and always supervise the app while it runs. However, most bugs got fixed right now, **it is** reliable to let it go, always report bugs.
+## Quick start
 
-# How to use
-Follow these steps to start using **PylaAI** on your Android device.
+Set **Brawl Stars to English** before you start. Use an Android phone or emulator that supports `arm64-v8a` or `x86_64`, screen capture and accessibility gestures.
 
-### 1. Install the App
-- Download a build from the **Releases** page when one is published, or
-- Build the APK yourself from the source code.
+1. **Install PylaAndroid.** Download a published APK from [GitHub Releases](https://github.com/Fetzi672/PylaAndroid/releases) and [verify it](VERIFY.md), or [build from source](#build-from-source).
+2. **Enable gestures.** On **Home**, tap **Open settings** under **Accessibility is off**. Enable PylaAndroid under **Accessibility → Installed apps**, then return and tap **Refresh**.
+3. **Choose a playstyle.** Open **Playstyles** and check the **Brawler queue**. For your first run, select the same brawler in the game and leave **Auto-pick brawler** off.
+4. **Start the session.** Tap **Start bot** on **Home**. In Android’s capture dialog, choose **Entire screen** if prompted and confirm. PylaAndroid launches Brawl Stars and uses the live screen to recognize the lobby and match.
+5. **End the session.** Tap **Stop bot** on **Home** or **Stop** in the floating menu. If input continues, disable the PylaAndroid service in Android’s accessibility settings.
 
-### 2. Grant Accessibility Permission
-1. Open **PylaAndroid**.
-2. Tap **Enable Accessibility Service**.
-3. Tap **Installed apps**
-4. If the permission is blocked by Android, go to:
+<details>
+<summary><strong>Android blocked the accessibility switch?</strong></summary>
 
+Only proceed if you trust the APK. Open **Settings → Apps → PylaAndroid → ⋮ → Allow restricted settings**, then return to **Accessibility**. Menu names vary by device. This permission allows the app to perform taps and swipes.
+
+</details>
+
+## Floating controls
+
+Tap **Overlay** on **Home** and allow PylaAndroid to display over other apps. Open the floating menu in the game to control the session.
+
+| Control | What it does |
+| :--- | :--- |
+| **Start** | Starts a session and requests screen capture if needed. |
+| **Pause / Resume** | Suspends or resumes bot input. |
+| **Stop** | Ends the session and stops screen capture. |
+
+**Screen capture is for live recognition.** PylaAndroid processes frames on your device. It does not save a video of the session or upload your screen.
+
+## Playstyles
+
+Choose a bundled playstyle or create your own with the [offline playstyle builder](tools/playstyle-builder/README.md). It runs in your browser without an account or a server.
+
+1. Open [the builder](tools/playstyle-builder/index.html) locally in a browser. Pick a preset such as **Kiter** or **Rusher**, then adjust distance, strafing and abilities.
+2. Click **Download .pyla**. Stop the bot and open **Playstyles → Import custom .pyla** on Android.
+3. Select the imported playstyle. After starting, check **Event log** for its name and watch the first match. Recognition and input checks still apply to custom scripts.
+
+Writing a script with an AI assistant? Start with the [playstyle authoring guide](tools/playstyle-builder/AGENTS.md).
+
+## Device compatibility
+
+Testing has covered a Galaxy S26 Ultra and a cloud Android 13 device configured for 16:9, 20:9 and 4:3. Physical tablets and unfolded phones have not been tested. On a slow CPU, a recognition cycle can take 0.7–1.1 seconds, delaying movement and attacks.
+
+<details>
+<summary><strong>Can I use an emulator?</strong></summary>
+
+Yes, if the Android image supports one of the packaged architectures and lets you enable accessibility gestures and screen capture. If you use the floating menu, also allow the app to display over other apps.
+
+</details>
+
+## Troubleshooting
+
+- **Stopped in the lobby?** Check that the game is in English and the selected brawler matches the queue. If selection times out, turn off **Auto-pick brawler** and select the brawler in the game before restarting.
+- **Stuck on a result screen?** Stop the bot, return to the lobby manually and check the event log. Some Solo Showdown layouts are still unreliable.
+- **Reporting a bug?** On **Home → Event log**, choose **Save log** or **Share log**. Include what you expected and when it went wrong.
+
+PylaAndroid does not request internet access. Reports are plain text and include device model, screen size, capture resolution and timing. They are designed to exclude screenshots, raw OCR text and credentials, but redaction is not a guarantee. **Read the file before sharing it**, especially in a public issue. [Diagnostics and privacy](docs/DIAGNOSTICS.md)
+
+## Build from source
+
+Use **JDK 17** and the **Android SDK (API 34)**. From a clean checkout, run the same checks as [Android CI](docs/CI.md):
+
+```sh
+./gradlew :app:testDebugUnitTest
+./gradlew :app:lintDebug
+./gradlew :app:assembleDebug
 ```
-Settings → Apps → PylaAndroid → ⋮ (Top-right menu) → Allow Restricted Settings
-```
 
-4. Return to **Settings → Accessibility** and enable the **PylaAI Accessibility Service**.
+The debug APK is in `app/build/outputs/apk/debug/`. Its debug signature cannot update an owner-signed release. For signed releases, see the [verification guide](VERIFY.md).
 
+## Credits and license
 
-**Game MUST be in English!**
+PylaAndroid is based on **PylaAI** by **AngelFire** and **iyordanov**. The Android port adapts their models, playstyles and logic for on-device use. PylaAI-derived material is licensed under [CC BY-NC 4.0](licenses/CC-BY-NC-4.0.txt). See [NOTICE](NOTICE) for attribution and details of the Android adaptations.
 
-
-### 3. Grant Screen Capture (MediaProjection) Permission
-1. Press **Start Bot**. (If you like it next to the start button there is an **overlay button** where you can activate a floating overlay to control the bot)
-2. Android will display a **Screen Capture** permission dialog.
-3. Tap **Start Now** (or **Allow**, depending on your Android version).
-4. If prompted, choose **Entire Screen**.
-
-> **Note:** This permission is required for the bot to analyze the screen. No screenshots or recordings are stored or uploaded.
-
-### 4. Enjoy external auto-farming
-Once pressed **Start Bot**:
-
-- **Brawl Stars** will launch automatically.
-- **Enjoy!**
-
-# Playstyle builder
-
-The optional [playstyle builder](tools/playstyle-builder/) generates a custom `.pyla` playstyle in
-your browser. Open `tools/playstyle-builder/index.html`, pick a preset, tune it and download the
-file — no server, account or upload involved. Import it in PylaAndroid via **Playstyles → Import
-custom .pyla**, then select the playstyle and check the logs after starting. The builder only
-creates the script; detections, brawler data and native input gates stay authoritative, and import
-success is not proof of gameplay behaviour. See the
-[builder README](tools/playstyle-builder/README.md) for limits and the included checks.<
-
-**Too lazy for playstyle builder and wanna use AI? Take a look at the [AGENTS.md](tools/playstyle-builder/AGENTS.md)**
-
-# Supported devices
-
-The app adapts to the screen layout and measures the device before a match instead of assuming one reference phone.
-
-| Layout | Status |
-| --- | --- |
-| 16:9 | Run on a cloud Android 13 instance (720p, slow CPU). |
-| About 19.5:9 to 20:9 | Run on a Galaxy S26 Ultra and on the cloud instance. |
-| 4:3 (tablets, unfolded foldables) | Run on the cloud instance only; no real tablet has been tested yet. |
-
-- The game language must be **English**.
-- APKs contain `arm64-v8a` and `x86_64` libraries only.
-- On slow devices a loop takes roughly 0.7–1.1 s; the bot reacts late there.
-- If it does not work on your device, export the diagnostic log from the app (**Save log** or **Share log**) and attach the file to a bug report. Reports contain the device model, screen and capture size, which is what we need to fix it. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for the current limits.
-
-# Can I use on Emulator?
-Yes! You can use **PylaAndroid's APK** also directly on your android **emulator**!
-
-# Diagnostics
-
-PylaAndroid can export a diagnostic report to help diagnose problems. The app has no network access and uploads nothing: the report is a text file that you save or share yourself. Reports are redacted and are intended to exclude screenshots, raw OCR text and credentials — this is the design intent, not a promise that a report can never contain anything sensitive. Full details live in [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
-
-> The report is plain text. Review the file before posting it publicly.
-
-# Credits
-Based on **PylaAI** by **AngelFire** and **iyordanov**. The PylaAI models, playstyles and other PylaAI-derived materials are licensed under **CC BY-NC 4.0** — see [licenses/CC-BY-NC-4.0.txt](licenses/CC-BY-NC-4.0.txt) and [NOTICE](NOTICE).
-
-## License
-
-Private repository, non-commercial. See [LICENSE](LICENSE). PylaAndroid must never be sold.
+**Non-commercial only. PylaAndroid must never be sold.** See [LICENSE](LICENSE) for permissions and restrictions. This project is unofficial and is not endorsed by Supercell.
