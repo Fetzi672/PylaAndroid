@@ -146,7 +146,134 @@ class PylaBoundedExecutionTest {
             val r = Math.toRadians(Py.toDouble(a[1]))
             tup((m.first * Math.cos(r) - m.second * Math.sin(r)) to (m.first * Math.sin(r) + m.second * Math.cos(r)))
         }
+        ctx["nav_terrain"] = true
+        bindNav(ctx, 1)
         return ctx
+    }
+
+    private fun bindNav(ctx: MutableMap<String, Any>, time: Long, epoch: Long = 1,
+                        loot: Map<String, Pair<Double, Double>> = emptyMap(),
+                        blocked: (Pair<Double, Double>, Pair<Double, Double>) -> Boolean = { _, _ -> false }) {
+        com.pyla.ai.engine.ShowdownNavigation.bind(ctx, ctx["persistent_data"] as PyDict,
+            time, epoch, "shelly", 125.0 to 125.0, 60.0, 1920, 1080, loot, blocked)
+    }
+
+    private fun navigatorScript(): PylaScript {
+        val dir = File(System.getProperty("pyla.playstylesDir") ?: "src/main/assets/pyla/playstyles")
+        val f = File(dir, "showdown_navigator.pyla")
+        return PylaScript.parseContent(f.name, f.readText())
+    }
+
+    @Test fun navigatorDoesNotTurnBackIntoIntermittentGas() {
+        val program = navigatorScript()
+        val ctx = buildContext().toMutableMap()
+        ctx["enemy_data"] = PyList()
+        ctx["teammate_data"] = PyList()
+        repeat(6) { index ->
+            val gas = if (index % 2 == 0) 20000L else 0L
+            ctx["is_there_poison_gas"] = NativeFn("is_there_poison_gas") { _, _ ->
+                dictOf("up" to gas, "left" to 0L, "right" to 0L, "down" to 0L)
+            }
+            bindNav(ctx, 1000L + 350L * index)
+            val r = program.runBounded(ctx)
+            assertEquals(PylaRunStatus.SUCCESS, r.status)
+            val dy = pairOf(r.movement)!!.second
+            assertTrue("tick $index steered into recent gas: $dy", if (index == 0) dy > 0 else dy >= 0)
+        }
+    }
+
+    @Test fun navigatorLootRequiresCorroborationAndNeverSurvivesGaps() {
+        val ctx = buildContext().toMutableMap()
+        val loot = mapOf("cube" to (240.0 to 125.0))
+        fun seen(at: Long, epoch: Long = 1, hints: Map<String, Pair<Double, Double>> = loot): Boolean {
+            bindNav(ctx, at, epoch, hints)
+            return ctx["nav_cube"] !== PyNone
+        }
+        assertEquals(false, seen(1000))
+        assertEquals(false, seen(1000))
+        assertEquals(true, seen(1250))
+        assertEquals(false, seen(1350, 2))
+        assertEquals(false, seen(2100, 2))
+        assertEquals(false, seen(2200, 2, emptyMap()))
+        assertEquals(false, seen(2300, 2))
+        assertEquals(false, seen(2400, 2, mapOf("cube" to (500.0 to 125.0))))
+    }
+
+    @Test fun navigatorCrateRequiresSightAndNoThreatAndCubeTakesPriority() {
+        var shots = 0
+        val ctx = buildContext { shots++ }.toMutableMap()
+        val foes = ctx.getValue("enemy_data")
+        ctx["enemy_data"] = PyList()
+        val crate = mapOf("crate" to (310.0 to 125.0))
+        val both = crate + ("cube" to (50.0 to 125.0))
+        val program = navigatorScript()
+        fun run(at: Long, cues: Map<String, Pair<Double, Double>>): String {
+            bindNav(ctx, at, loot = cues)
+            val result = program.runBounded(ctx)
+            assertEquals(PylaRunStatus.SUCCESS, result.status)
+            return (ctx["persistent_data"] as PyDict).map["nav_goal"] as String
+        }
+        assertEquals("explore", run(1000, crate)); assertEquals(0, shots)
+        assertEquals("crate", run(1200, crate)); assertEquals(1, shots)
+        ctx["is_enemy_hittable"] = NativeFn("is_enemy_hittable") { _, _ -> false }
+        assertEquals("crate", run(1400, both)); assertEquals(1, shots)
+        assertEquals("cube", run(1600, both)); assertEquals(1, shots)
+        ctx["enemy_data"] = foes
+        assertEquals("fight", run(1800, both)); assertEquals(1, shots)
+        ctx["is_super_ready"] = false
+        ctx["is_enemy_hittable"] = NativeFn("is_enemy_hittable") { _, _ -> true }
+        assertEquals("fight", run(2000, both)); assertEquals(2, shots)
+    }
+
+    @Test fun navigatorRoutesAroundWallsAndStopsIfBoxedIn() {
+        val ctx = buildContext().toMutableMap()
+        val program = navigatorScript()
+        ctx["enemy_data"] = PyList()
+        ctx["is_there_poison_gas"] = NativeFn("is_there_poison_gas") { _, _ ->
+            dictOf("up" to 0L, "left" to 12000L, "down" to 0L, "right" to 0L)
+        }
+        var checks = 0
+        bindNav(ctx, 1000) { _, to -> checks++; to.first > 160 && kotlin.math.abs(to.second - 125) < 30 }
+        val detour = pairOf(program.runBounded(ctx).movement)!!
+        assertTrue(detour.first > 0 && kotlin.math.abs(detour.second) > 10)
+        assertTrue(checks in 1..18)
+        bindNav(ctx, 1200) { _, _ -> true }
+        assertEquals(0.0 to 0.0, pairOf(program.runBounded(ctx).movement))
+    }
+
+    @Test fun navigatorRespectsCloseGasAndAllowsParallelLootInOuterBand() {
+        val program = navigatorScript()
+        val ctx = buildContext().toMutableMap()
+        ctx["enemy_data"] = PyList()
+        var close = false
+        ctx["is_there_poison_gas"] = NativeFn("is_there_poison_gas") { a, _ ->
+            val gas = if (close || Py.toDouble(a[2]) > 2.0) 8000L else 0L
+            dictOf("up" to gas, "left" to 3500L, "right" to 4200L, "down" to 0L).also {
+                if (gas == 0L) { it.map["left"] = 0L; it.map["right"] = 0L }
+            }
+        }
+        fun tick(t: Long): Pair<Double, Double> {
+            bindNav(ctx, t, loot = mapOf("cube" to (240.0 to 125.0)))
+            return pairOf(program.runBounded(ctx).movement)!!
+        }
+        assertTrue(tick(1000).second > 0)
+        assertTrue(tick(1300).first > 0)
+        close = true
+        assertTrue(tick(1600).second > 0)
+        assertEquals("escape", (ctx["persistent_data"] as PyDict).map["nav_goal"])
+    }
+
+    @Test fun navigatorCannotShootACrateUsingUnknownTerrain() {
+        var shots = 0
+        val ctx = buildContext { shots++ }.toMutableMap()
+        val program = navigatorScript()
+        ctx["enemy_data"] = PyList()
+        ctx["nav_terrain"] = false
+        repeat(3) {
+            bindNav(ctx, 1000L + it*300, loot = mapOf("crate" to (315.0 to 125.0)))
+            assertEquals(PylaRunStatus.SUCCESS, program.runBounded(ctx).status)
+        }
+        assertEquals(0, shots)
     }
 
     // ---------- positive controls: legitimate execution still succeeds ----------
@@ -375,7 +502,7 @@ class PylaBoundedExecutionTest {
         assertTrue("bundled asset directory must exist: $dir", dir.isDirectory)
         val files = (dir.listFiles { f -> f.isFile && f.name.endsWith(".pyla") } ?: emptyArray())
             .sortedBy { it.name }
-        assertEquals("six bundled playstyles", 6, files.size)
+        assertEquals("seven bundled playstyles", 7, files.size)
 
         val report = StringBuilder()
         for (f in files) {

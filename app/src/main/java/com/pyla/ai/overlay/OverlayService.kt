@@ -22,6 +22,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import com.pyla.ai.capture.ScreenRecording
+import com.pyla.ai.capture.RecordingOverlay
 import com.pyla.ai.engine.BotEngine
 import com.pyla.ai.engine.BotStatus
 import com.pyla.ai.engine.HudTelemetry
@@ -83,6 +84,23 @@ class OverlayService : Service() {
     private var hudRaw = HudRawValues()
     private var hudError: String? = null
     private var detailOpen = false
+
+    // Coalesce motion/layout changes. Stable controls are refreshed by the normal
+    // status tick only. No UI waits or additional screen capture on the vision path.
+    private var snapshotQueued = false
+    private val snapshotForVideo = Runnable {
+        snapshotQueued = false
+        ScreenRecording.publishOverlay {
+            RecordingOverlay.snapshot(geometry.widthPx, geometry.heightPx,
+                listOfNotNull<View>(hudView, bubbleView) + controlViews)
+        }
+    }
+
+    private fun scheduleVideoSnapshot() {
+        if (ScreenRecording.active && !snapshotQueued) {
+            snapshotQueued = handler.postDelayed(snapshotForVideo, 42L)
+        }
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -371,6 +389,7 @@ class OverlayService : Service() {
         bubbleView?.apply { setEngine(running, paused) }
         controlViews.forEach { it.setEngine(running, paused) }
         applyHudLayout()
+        scheduleVideoSnapshot()
     }
 
     /** The detail row only exists while the bubble's control menu is open. */
@@ -401,6 +420,7 @@ class OverlayService : Service() {
         // Controls exist whenever any menu progress is visible (including the fade in/out frames).
         if (controller.controlsVisible) ensureControls(true) else ensureControls(false)
         syncDetailRow()
+        scheduleVideoSnapshot()
     }
 
     private fun onStageTransition(prev: OverlayStage, next: OverlayStage) {
@@ -453,6 +473,7 @@ class OverlayService : Service() {
         p.x = (startParamX + dx.roundToInt()).coerceIn(-metrics.bubbleSizePx / 2, geometry.widthPx - metrics.bubbleSizePx / 2)
         p.y = (startParamY + dy.roundToInt()).coerceIn(band.top, (band.bottom - metrics.bubbleSizePx).coerceAtLeast(band.top))
         bubbleView?.let { updateWindow(it, p) }
+        scheduleVideoSnapshot()
         return true
     }
 
@@ -511,6 +532,10 @@ class OverlayService : Service() {
             3 -> ScreenRecording.toggle(this)
         }
         refreshStatus()
+        if (index == 3 && ScreenRecording.active) {
+            handler.removeCallbacks(snapshotForVideo)
+            snapshotForVideo.run()
+        }
     }
 
     // ---------------------------------------------------------------- views

@@ -26,6 +26,11 @@ object AssetBundler {
             // managed assets are reconciled with this APK.
             syncBrawlerCatalog(context, rootDir)
             syncTerrainModel(context, rootDir)
+            try {
+                NavigatorInstall.add(rootDir) { context.assets.open("pyla/playstyles/${NavigatorInstall.FILE}") }
+            } catch (e: Exception) {
+                DiagnosticLog.failure("assets", "navigator", "addition_failed", e)
+            }
             return rootDir
         }
         Log.i(TAG, "First-run extraction of bundled Pyla assets -> ${rootDir.absolutePath}")

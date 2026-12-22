@@ -55,7 +55,7 @@ class ChaosContinuationWiringTest {
         assertTrue(source("LobbyAutomation").contains("StateFinder.getState(mat, chaosGeneration, frame.capturedAtMs)"))
         val p = source("Play")
         assertTrue(p.contains("classificationCapturedAtMs = capturedAtMs"))
-        assertTrue(p.contains("StateFinder.pairedObservation(it, classificationGeneration, classificationCapturedAtMs, menuLanes)"))
+        assertTrue(p.contains("StateFinder.pairedObservation(it, classificationGeneration, classificationCapturedAtMs, menuLanes, ultraGameplay = performanceProfile == PerformanceProfile.ULTRA && !reserveReader)"))
     }
     @Test fun lifecycleRevocationIsAtomicWithTheOwnerCheck() {
         val engine = source("BotEngine")

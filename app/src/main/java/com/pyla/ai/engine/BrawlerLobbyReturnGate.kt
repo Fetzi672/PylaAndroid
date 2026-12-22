@@ -431,9 +431,7 @@ object BrawlerLobbyReturnGate {
     private fun isSupported(width: Int, height: Int): Boolean {
         if (width < MIN_SOURCE_WIDTH || width > MAX_SOURCE_WIDTH) return false
         if (height < MIN_SOURCE_HEIGHT || height > MAX_SOURCE_HEIGHT) return false
-        if (width.toLong() * 9L < height.toLong() * 16L) return false
-        if (width.toLong() * PERCENT > height.toLong() * 235L) return false
-        return true
+        return com.pyla.ai.capture.UiLayout.supportsControls(width, height)
     }
 
     /** Builds one source rectangle with exact floor(fraction * dimension) endpoints. */

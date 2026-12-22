@@ -8,6 +8,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.ui.semantics.Role
+import com.pyla.ai.engine.PerformanceProfile
+import com.pyla.ai.engine.PerformanceProfileStore
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -134,6 +142,7 @@ fun SettingsScreen(
         Text("Overrides save instantly · restart bot to apply", color = PylaColors.TextLow, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
         Spacer(Modifier.height(14.dp))
         Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            PerformanceProfileCard()
             for (def in allSettings) {
                 PylaCard {
                     SectionHeader(headerIcon(def.section), def.section, def.accent)
@@ -214,7 +223,7 @@ fun SettingsScreen(
                 }
             }
             Text(
-                "Settings are written directly to the TOML config files on disk. Changes take effect on next bot start.",
+                "Settings are saved on this device. Restart the bot to apply your changes.",
                 style = MaterialTheme.typography.bodySmall,
                 color = PylaColors.TextLow,
                 modifier = Modifier.padding(bottom = 28.dp),
@@ -310,6 +319,44 @@ private fun SettingRow(relativePath: String, item: SettingItem, accent: Color, o
                     )
                     if (!overrideExists && defaultVal.isNotEmpty()) {
                         Text(defaultVal, style = MaterialTheme.typography.bodySmall, color = PylaColors.TextLow)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PerformanceProfileCard() {
+    val context = LocalContext.current
+    var selected by remember { mutableStateOf(PerformanceProfileStore.load(context)) }
+    PylaCard {
+        SectionHeader(Icons.Default.Speed, "Performance profile", PylaColors.Teal)
+        Text("Object detection · applies on the next bot start", style = MaterialTheme.typography.bodySmall,
+            color = PylaColors.TextMed)
+        Column(Modifier.selectableGroup()) {
+            for (profile in PerformanceProfile.entries) {
+                val (label, hint) = when (profile) {
+                    PerformanceProfile.AUTO -> "Auto" to "Use device tuning and config defaults"
+                    PerformanceProfile.BALANCED -> "Balanced" to "2 threads · Prioritize responsiveness"
+                    PerformanceProfile.PERFORMANCE -> "Performance" to "3 threads · Keep more detail"
+                    PerformanceProfile.ULTRA -> "Ultra" to "4 threads · May use more power and run hotter"
+                }
+                val active = profile == selected
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                        .selectable(selected = active, role = Role.RadioButton, onClick = {
+                            PerformanceProfileStore.save(context, profile)
+                            selected = profile
+                        }).padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = active, onClick = null,
+                        colors = RadioButtonDefaults.colors(selectedColor = PylaColors.Teal))
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(hint, style = MaterialTheme.typography.bodySmall, color = PylaColors.TextMed)
                     }
                 }
             }

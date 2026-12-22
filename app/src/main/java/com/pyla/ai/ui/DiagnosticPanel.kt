@@ -25,6 +25,9 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,10 +72,13 @@ fun DiagnosticPanel(modifier: Modifier = Modifier) {
     }
 
     // Low-rate periodic refresh of bounded line copies only.
-    LaunchedEffect(Unit) {
-        while (true) {
-            lines = DiagnosticLog.recentLines(RECENT_LINE_LIMIT)
-            delay(REFRESH_MILLIS)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                lines = DiagnosticLog.recentLines(RECENT_LINE_LIMIT)
+                delay(REFRESH_MILLIS)
+            }
         }
     }
 

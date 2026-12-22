@@ -43,6 +43,7 @@ class Play(
     tileDetectorModelPath: String,
     closeTileDetectorModelPath: String,
     var pylaScript: PylaScript? = null,
+    private val performanceProfile: PerformanceProfile = PerformanceProfile.AUTO,
     /**
      * Live authority check for gameplay input, bound by the host to its stop/pause state. Every
      * attack DOWN is gated on it at dispatch time, so a queued command cannot fire after the
@@ -54,8 +55,8 @@ class Play(
     companion object {
         private const val TAG = "PylaPlay"
         /**
-         * Max age of the capture that a gameplay decision may be derived from. Older frames can no
-         * longer prove that the player is where the detections say, so they never authorize input.
+         * Max age of the current frame at input dispatch. The older player observation may
+         * corroborate a pair for longer, but never extends this input deadline.
          */
         const val MAX_EVIDENCE_FRAME_AGE_MS = 3_000L
 
@@ -84,6 +85,7 @@ class Play(
     private var entityVariantDir: File? = null
     private val entityInferenceSamples = ArrayList<Long>(ENTITY_TIER_SAMPLES)
     private val entityModelPath: String = mainInfoModelPath
+    private var tabletRescue: TabletRescue<Detect>? = null
     private var detectMainInfo: Detect = createEntityDetector(entityModelPath, tune = false)
     private var inferenceTuned = false
 
@@ -97,9 +99,17 @@ class Play(
         val resolved = File(modelPath).let { if (it.isAbsolute) it else PylaConfig.resolve(modelPath) }
         val pose = com.pyla.ai.config.V16Assets.factory(PylaConfig.root(), resolved)
             ?: return Detect(modelPath, classes = listOf("enemy", "teammate", "player"),
+                profileThreads = performanceProfile.entityThreads,
                 telemetryRole = PerceptionPerformanceTelemetry.ROLE_ENTITY, autoTune = tune)
         fun factory() = Detect(pose.absolutePath, classes = PoseV16.labels, inputSize = 384 to 640,
-            poseV16 = true, telemetryRole = PerceptionPerformanceTelemetry.ROLE_ENTITY, autoTune = tune)
+            poseV16 = true, profileThreads = performanceProfile.entityThreads,
+            telemetryRole = PerceptionPerformanceTelemetry.ROLE_ENTITY, autoTune = tune).also {
+            // Only this path has both verified factory weights and the full default canvas.
+            if (entityVariantDir == null) tabletRescue = TabletRescue { trial ->
+                gameplayEvidence.reset()
+                trial.close()
+            }
+        }
         try {
             // The game always renders in landscape; the engine may be created while the display
             // is still showing the portrait app, so judge the fit on the landscape orientation.
@@ -121,11 +131,13 @@ class Play(
         val classes = PoseV16.labels
         val detector = if (previousTier == null) Detect(File(dir, variant.file).absolutePath, classes = classes,
             inputSize = variant.height to variant.width, poseV16 = true,
+            profileThreads = performanceProfile.entityThreads,
             telemetryRole = PerceptionPerformanceTelemetry.ROLE_ENTITY, autoTune = tune)
         else Detect(File(dir, variant.file).absolutePath, classes = classes,
             inputSize = variant.height to variant.width, poseV16 = true, threads = InferenceTuner.tierThreads(
                 previousTier.activeThreads, previousTier.activeProvider, previousTier.tunedMedianMs),
             inheritedProvider = previousTier.activeProvider,
+            profileThreads = performanceProfile.entityThreads,
             telemetryRole = PerceptionPerformanceTelemetry.ROLE_ENTITY)
         PylaLog.p(TAG, "entity model ${variant.width}x${variant.height} provider=${detector.activeProvider} " +
             "threads=${detector.activeThreads}")
@@ -144,6 +156,10 @@ class Play(
         terrainWorker.drain()
         terrainBusy = false
         inferenceTuned = true
+        recoverySession?.close()
+        recoverySession = null
+        tabletRescue?.reset()
+        tabletRescue = null
         try {
             val previous = detectMainInfo
             val variantDir = entityVariantDir
@@ -163,7 +179,7 @@ class Play(
                 if (preferredIndex > 0) {
                     try {
                         val replacement = entityVariant(variantDir, candidates[preferredIndex], false, selected)
-                        selected.close()
+                        retainForRecovery(selected, candidates[preferredIndex].width, selected.tunedMedianMs)
                         selected = replacement
                         selectedIndex = preferredIndex
                     } catch (t: Throwable) {
@@ -204,23 +220,37 @@ class Play(
     /**
      * Called with every gameplay-loop entity inference time, including frames that have not
      * been admitted yet. Waiting for admission before sampling deadlocked a slow device: when a
-     * single inference exceeded the 3 s freshness window no frame could ever be admitted, so the
+     * single inference exceeded the 3 s input deadline no frame could authorize input, so the
      * tier was never downgraded. Switches only the model canvas; admission and input gates are
      * untouched. A lone non-player deadline spike is debounced only on the last detail step;
      * otherwise a full [ENTITY_TIER_SAMPLES] median above [EntityModelVariants.BUDGET_MS] switches
      * once per step.
      */
+    private val showdownLoot by lazy(LazyThreadSafetyMode.NONE) { ShowdownLoot() }
+    private val recovery = DetailRecovery()
+    private var recoverySession: Detect? = null
+
+    private fun retainForRecovery(previous: Detect, nextWidth: Int, costMs: Long?) {
+        if (ultraLoad != null && previous.inputSize == (384 to 640) && nextWidth == 512 &&
+            costMs != null && costMs in 1L..600L && recoverySession == null) {
+            recoverySession = previous
+        } else previous.close()
+    }
+
     private val detailBurst = DetailBurst()
     private var detailSession: Detect? = null
 
-    private fun adaptEntityTier(inferenceMs: Long, player: Boolean, visibleEntity: Boolean) {
+    private fun adaptEntityTier(inferenceMs: Long, player: Boolean, visibleEntity: Boolean, budget: Long) {
         val dir = entityVariantDir ?: return
         if (cheaperEntityVariants.isEmpty()) return
         // Preserve the last detail tier across loading scenes. Actual in-game
         // detections are counted before admission, even when the frame is stale.
         if (!EntityModelVariants.collectTierCost(cheaperEntityVariants.first().width, visibleEntity, inferenceMs)) return
         entityInferenceSamples.add(inferenceMs)
-        if (!EntityModelVariants.liveDowngrade(entityInferenceSamples, cheaperEntityVariants.first().width, player)) {
+        val downgrade = EntityModelVariants.liveDowngrade(
+            entityInferenceSamples, cheaperEntityVariants.first().width, player, budget,
+        )
+        if (!downgrade) {
             if (entityInferenceSamples.size >= ENTITY_TIER_SAMPLES) entityInferenceSamples.clear()
             return
         }
@@ -232,10 +262,13 @@ class Play(
             val replacement = entityVariant(dir, next, false, detectMainInfo)
             val previous = detectMainInfo
             detectMainInfo = replacement
-            if (next.width == 448 && previous.inputSize == (288 to 512)) detailSession = previous
-            else previous.close()
+            if (next.width == 448 && previous.inputSize == (288 to 512)) {
+                detailSession = previous
+                recoverySession?.close()
+                recoverySession = null
+            } else retainForRecovery(previous, next.width, decidingSampleMs)
             cheaperEntityVariants = cheaperEntityVariants.drop(1)
-            DiagnosticLog.event("engine.entity_model", "sample_ms=$decidingSampleMs switched_to=${next.width}x${next.height}")
+            DiagnosticLog.event("engine.entity_model", "sample_ms=$decidingSampleMs switched_to=${next.width}x${next.height} first_step_budget_ms=$budget")
             PylaLog.p(TAG, "entity inference sample ${decidingSampleMs}ms exceeded budget/admission window: " +
                 "switched to ${next.width}x${next.height}")
         } catch (t: Throwable) {
@@ -260,11 +293,13 @@ class Play(
 
     private fun createTileDetector(tune: Boolean): Detect =
         Detect(resolvedTerrainFile.absolutePath, classes = tileDetectorClasses,
+            profileThreads = performanceProfile.terrainThreads,
             telemetryRole = PerceptionPerformanceTelemetry.ROLE_TILE,
             semanticTerrain = useSemanticTerrain, terrainTileSize = botConfig().getDouble("perceived_tile_size", 54.0),
             autoTune = tune)
     private val detectCenteredTileDetector: Detect? = if (PylaUtils.configBool(PylaConfig.load("cfg/bot_config.toml").opt("centered_wall_detection"), false))
         Detect(closeTileDetectorModelPath, classes = botConfig().getStringList("wall_model_classes", listOf("wall", "bush", "close_bush")),
+            profileThreads = performanceProfile.terrainThreads,
             telemetryRole = PerceptionPerformanceTelemetry.ROLE_TILE_CENTERED) else null
 
     private val tileSize: Double get() = botConfig().getDouble("perceived_tile_size", 54.0)
@@ -305,6 +340,8 @@ class Play(
     private var terrainSample: TerrainSample? = null
     private val terrainWorker = TerrainWorker<Pair<TerrainSample, Long>>()
     private var terrainBusy = false
+    private val ultraLoad = if (performanceProfile == PerformanceProfile.ULTRA) UltraLoad() else null
+    private var reserveReader = false
     /** True until a saved attack-control calibration made the per-frame search unnecessary. */
     private var attackControlSearchPending = true
     private var terrainDeferrals = 0
@@ -336,13 +373,14 @@ class Play(
      * Gameplay admission. A classifier answer alone never authorizes input: it needs fresh, current
      * player evidence from two distinct frames (see [GameplayEvidenceGate]).
      */
-    val gameplayEvidence = GameplayEvidenceGate(MAX_EVIDENCE_FRAME_AGE_MS)
+    val gameplayEvidence = GameplayEvidenceGate()
 
     /**
      * Last strategy movement that was actually applied, including an intentional `(0,0)` still. It is
      * a value for the script's own `last_movement` context only: nothing here is replayed as input.
      */
     private var movementReceipt: MovementReceipt? = null
+    private val calibrationHandoff = InferenceTuner.CalibrationHandoff()
     private var lastMovement: Any? = ""
 
     @Synchronized private fun settleMovement(superseding: Boolean = false) {
@@ -417,7 +455,7 @@ class Play(
     private var classificationGeneration = 0L
     private var classificationCapturedAtMs = 0L
     internal var classifyFrame: (Mat) -> StateFinder.StateObservation = {
-        StateFinder.pairedObservation(it, classificationGeneration, classificationCapturedAtMs, menuLanes)
+        StateFinder.pairedObservation(it, classificationGeneration, classificationCapturedAtMs, menuLanes, ultraGameplay = performanceProfile == PerformanceProfile.ULTRA && !reserveReader)
     }
     private fun gameplayState(observed: StateFinder.StateObservation): String {
 
@@ -802,16 +840,20 @@ class Play(
 
     private data class SuperEvidence(val point: PhoneVisualCues.SuperPoint, val capturedAtMs: Long, val geometry: Long)
     @Volatile private var superEvidence: SuperEvidence? = null
-    fun checkIfSuperReady(frame: Mat, capturedAtMs: Long = 0L): Boolean {
+    fun checkIfSuperReady(frame: Mat, capturedAtMs: Long = 0L, pairMs: Long = -1L): Boolean {
         val geometry = InputCoordinates.geometryGeneration
         val policy = SuperReadinessPolicy.fromLegacy(
             botConfig().opt("super_pixels_minimum"),
             lobbyConfig().opt("pixel_counter_crop_area.super"),
         )
-        val point = PhoneVisualCues.superReady(frame, policy)
+        val parallel = menuLanes.parallelCues(pairMs)
+        val startedNs = System.nanoTime()
+        val point = if (parallel) PhoneVisualCues.superReady(frame, policy, menuLanes)
+            else PhoneVisualCues.superReady(frame, policy)
         superEvidence = if (point != null && geometry == InputCoordinates.geometryGeneration)
             SuperEvidence(point, capturedAtMs, geometry) else null
-        DiagnosticLog.sample("combat.super_readiness", "ready=${point != null} visual=true")
+        val superMs = (System.nanoTime() - startedNs) / 1_000_000L
+        DiagnosticLog.sample("combat.super_readiness", "ready=${point != null} visual=true super_ms=$superMs parallel=$parallel")
         return point != null
     }
 
@@ -870,9 +912,30 @@ class Play(
         TerrainObservation.fromDetections(td, semantic = detectTileDetector?.isSemanticTerrain == true)
 
 
+    internal fun onConfirmedLobby() {
+        if (!closed) tabletRescue?.confirmedLobby()
+    }
+
+    private fun openTabletTier(tier: EntityModelVariants.Variant): Detect? {
+        if (closed || Thread.currentThread().isInterrupted) return null
+        return try {
+            val dir = EntityModelVariants.install(com.pyla.ai.PylaApp.ctx(), PylaConfig.root()) ?: return null
+            gameplayEvidence.reset() // Never combine a factory observation with a trial observation.
+            entityVariant(dir, tier, false, detectMainInfo)
+        } catch (e: Exception) {
+            if (e is InterruptedException) throw e
+            DiagnosticLog.failure("engine", "entity_model", "tablet_tier_unavailable", e)
+            null
+        }
+    }
+
     fun getMainData(frame: Mat): MutableMap<String, MutableList<FloatArray>> =
-        (detailSession?.takeIf { detailBurst.active } ?: detectMainInfo)
-            .detectObjects(frame, confThresh = entityDetectionConfidence) as MutableMap<String, MutableList<FloatArray>>
+        getMainData(frame, defaultEntityDetector())
+
+    private fun defaultEntityDetector() = detailSession?.takeIf { detailBurst.active } ?: detectMainInfo
+
+    private fun getMainData(frame: Mat, detector: Detect): MutableMap<String, MutableList<FloatArray>> =
+        detector.detectObjects(frame, confThresh = entityDetectionConfidence) as MutableMap<String, MutableList<FloatArray>>
 
     fun validateGameData(data: MutableMap<String, MutableList<FloatArray>>?): MutableMap<String, MutableList<FloatArray>>? {
         if (data == null) return null
@@ -892,6 +955,30 @@ class Play(
         }
     }
 
+
+    private fun offerTerrain(
+        frame: Mat, frameGeneration: Long, capturedAtMs: Long, expectedTerrainMs: Long, wallsStarted: Long,
+    ) {
+        val owned = frame.clone()
+        var accepted = false
+        try {
+            accepted = terrainWorker.offer {
+                try {
+                    val tiles = processTileData(getTileData(owned, null))
+                    TerrainSample(tiles, frameGeneration, capturedAtMs) to (monotonicNowMs() - wallsStarted)
+                } catch (e: Exception) {
+                    DiagnosticLog.failure("gameplay", "terrain", "worker_failed", e)
+                    // Failure is not a fresh observation of an unobstructed path.
+                    TerrainSample(TerrainObservation(), frameGeneration, 0L) to expectedTerrainMs
+                } finally { owned.release() }
+            }
+            if (accepted) {
+                terrainBusy = true
+                timeSinceWallsChecked = monotonicNowMs() / 1000.0
+                terrainDeferrals = 0
+            }
+        } finally { if (!accepted) owned.release() }
+    }
 
     /**
      * Per-frame gameplay entry point.
@@ -927,6 +1014,7 @@ class Play(
                 lastTerrain = TerrainObservation()
                 terrainSample = null
                 timeSinceWallsChecked = 0.0
+                tabletRescue?.reset()
                 gameplayGeometry = geometry
             }
             combatGeneration
@@ -936,17 +1024,37 @@ class Play(
         val detectStarted = monotonicNowMs()
         // Preserve the full menu veto on every frame, overlapping read-only work instead of
         // carrying a previous unknown verdict across a screen transition.
+        var menuMs = 0L
+        var modelWidth = 0
+        val recoveryDetector = recoverySession?.takeIf {
+            detectMainInfo.inputSize == (288 to 512) && recovery.useDetail(capturedAtMs)
+        }
+        reserveReader = ultraLoad?.reserveReader(frameGeneration, capturedAtMs) == true && terrainWorker.running()
         val (current, measured) = framePairing.read({
             val raw = classifyFrame(frame)
+            menuMs = monotonicNowMs() - detectStarted
             publishObservation(raw)
             gameplayState(raw)
         }, {
-            getMainData(frame) to (monotonicNowMs() - detectStarted)
+            val trial = tabletRescue?.select(frame.cols(), frame.rows(), capturedAtMs, ::openTabletTier)
+            val detector = trial ?: recoveryDetector ?: defaultEntityDetector()
+            modelWidth = detector.inputSize.second
+            val detections = try {
+                getMainData(frame, detector)
+            } catch (e: Exception) {
+                if ((trial == null && recoveryDetector == null) || e is InterruptedException) throw e
+                if (trial != null) tabletRescue?.reset()
+                DiagnosticLog.failure("engine", "entity_model",
+                    if (trial != null) "tablet_detection_failed" else "recovery_detection_failed", e)
+                hashMapOf<String, MutableList<FloatArray>>() // deny; no repeat on this frame
+            }
+            detections to (monotonicNowMs() - detectStarted)
         })
         var data = measured.first
         val detectMs = measured.second
         val pairMs = monotonicNowMs() - detectStarted
-        DiagnosticLog.sample("gameplay.pipeline", "detect_ms=$detectMs pair_ms=$pairMs")
+        DiagnosticLog.sample("gameplay.pipeline", "detect_ms=$detectMs pair_ms=$pairMs model_width=$modelWidth " +
+            "menu_ms=$menuMs profile=$performanceProfile")
 
         // Observe raw detections before the missing-player path discards them.
         DiagnosticLog.event("detection.player_presence", "present=${!data["player"].isNullOrEmpty()}")
@@ -970,7 +1078,9 @@ class Play(
             if (detailBurst.active) DiagnosticLog.event("engine.detail_retry", "players=$playerBoxes cost_ms=$detectMs")
             detailBurst.record(statePermitted, visibleEntity, playerBoxes, detectMs)
         }
-        if (statePermitted) adaptEntityTier(detectMs, playerBoxes > 0, visibleEntity)
+        val normalBudget = performanceProfile.detailBudgetMs
+        val budget = ultraLoad?.detailBudget(frameGeneration, capturedAtMs, normalBudget) ?: normalBudget
+        if (statePermitted && recoveryDetector == null) adaptEntityTier(detectMs, playerBoxes > 0, visibleEntity, budget)
 
         val nowMs = monotonicNowMs()
         val evidence = if (statePermitted) {
@@ -978,8 +1088,18 @@ class Play(
         } else {
             gameplayEvidence.observeMenuScreen()
         }
+        if (recoverySession != null) {
+            recovery.record(capturedAtMs, evidence.reason, detectMs, recoveryDetector != null)
+            if (recoveryDetector != null) DiagnosticLog.sample("engine.detail_recovery",
+                "width=$modelWidth reason=${evidence.reason} cost_ms=$detectMs")
+        }
+        tabletRescue?.record(capturedAtMs, detectMs, statePermitted && playerBoxes == 1 && boxValid, evidence.reason)
         if (!evidence.admitted) {
             PipelineTimingTelemetry.interruption(evidence.reason.name)
+            if (evidence.reason == GameEvidenceReason.PLAYER_MISSING) {
+                DiagnosticLog.sample("detection.player_missing", "profile=$performanceProfile model_width=$modelWidth " +
+                    "visible_entity=$visibleEntity state_permitted=$statePermitted")
+            }
             synchronized(this) {
                 // A fresh singleton can interrupt a steering streak without proving movement.
                 // Revoke ALL input; only keep direction statistics, never a vector or lease.
@@ -1023,15 +1143,29 @@ class Play(
         val wallsStarted = monotonicNowMs()
         if (terrainBusy) terrainWorker.poll()?.let { (sample, cost) ->
             terrainBusy = false
-            terrainSample = sample
+            // A completed worker can belong to a revoked player/geometry generation.
+            // Never install those pixels or restart a full expensive cooldown for them.
+            val usable = sample.forFrame(frameGeneration, wallsStarted, MAX_EVIDENCE_FRAME_AGE_MS) != null
+            terrainSample = sample.takeIf { usable }
             lastTerrainCostMs = cost
             // Submission time alone permits back-to-back work on overloaded devices.
             timeSinceWallsChecked = monotonicNowMs() / 1000.0
-            DiagnosticLog.sample("gameplay.terrain_worker", "duration_ms=$cost")
+            DiagnosticLog.sample("gameplay.terrain_worker", "duration_ms=$cost accepted=$usable")
         }
-        val terrainDue = !terrainBusy && InferenceTuner.terrainDue(
-            monotonicNowMs() / 1000.0, timeSinceWallsChecked, wallsTresholdSec, lastTerrainCostMs)
+        val pressured = ultraLoad?.observe(frameGeneration, capturedAtMs, pairMs) == true
         val expectedTerrainMs = maxOf(lastTerrainCostMs, detectTileDetector?.tunedMedianMs ?: 0L)
+        val terrainNow = monotonicNowMs() / 1000.0
+        val configured = wallsTresholdSec
+        val scheduled = InferenceTuner.terrainDue(terrainNow, timeSinceWallsChecked, configured, lastTerrainCostMs)
+        // Never start back-to-back work or override the configured refresh interval.
+        val early = !scheduled && !terrainBusy && !centeredWallDetection && !attackControlSearchPending &&
+            expectedTerrainMs > InferenceTuner.CHEAP_TERRAIN_MS && terrainNow - timeSinceWallsChecked > maxOf(1.0, configured) &&
+            ultraLoad?.advanceRefresh(terrainSample, frameGeneration, wallsStarted, expectedTerrainMs,
+                MAX_EVIDENCE_FRAME_AGE_MS, pairMs) == true
+        val reacquire = !scheduled && !terrainBusy && !centeredWallDetection && !attackControlSearchPending &&
+            ultraLoad?.reacquireTerrain(terrainSample, frameGeneration, wallsStarted, MAX_EVIDENCE_FRAME_AGE_MS,
+                terrainNow - timeSinceWallsChecked, configured, expectedTerrainMs) == true
+        val terrainDue = !terrainBusy && (scheduled || early || reacquire)
         val deferTerrain = terrainDue &&
             (InferenceTuner.deferTerrain(attackControlSearchPending, expectedTerrainMs, terrainDeferrals,
                 MAX_EVIDENCE_FRAME_AGE_MS - (monotonicNowMs() - capturedAtMs)) ||
@@ -1039,25 +1173,10 @@ class Play(
         val backgroundTerrain = !centeredWallDetection && expectedTerrainMs > InferenceTuner.CHEAP_TERRAIN_MS
         val startTerrain = InferenceTuner.startTerrain(terrainDue, deferTerrain, backgroundTerrain, terrainDeferrals)
         if (terrainDue && !startTerrain) terrainDeferrals++
+        val refreshAfterApply = startTerrain && backgroundTerrain && !attackControlSearchPending &&
+            ultraLoad?.canShift(terrainSample, frameGeneration, wallsStarted, expectedTerrainMs, MAX_EVIDENCE_FRAME_AGE_MS) == true
         if (startTerrain && backgroundTerrain) {
-            val owned = frame.clone()
-            var accepted = false
-            try {
-                accepted = terrainWorker.offer {
-                    try {
-                        val tiles = processTileData(getTileData(owned, null))
-                        TerrainSample(tiles, frameGeneration, capturedAtMs) to (monotonicNowMs() - wallsStarted)
-                    } catch (e: Exception) {
-                        DiagnosticLog.failure("gameplay", "terrain", "worker_failed", e)
-                        TerrainSample(TerrainObservation(), frameGeneration, capturedAtMs) to expectedTerrainMs
-                    } finally { owned.release() }
-                }
-                if (accepted) {
-                    terrainBusy = true
-                    timeSinceWallsChecked = monotonicNowMs() / 1000.0
-                    terrainDeferrals = 0
-                }
-            } finally { if (!accepted) owned.release() }
+            if (!refreshAfterApply) offerTerrain(frame, frameGeneration, capturedAtMs, expectedTerrainMs, wallsStarted)
         } else if (startTerrain) {
             terrainDeferrals = 0
             val td = getTileData(frame, data["player"])
@@ -1080,7 +1199,7 @@ class Play(
             timeSinceGadgetChecked = currentTime
         }
         if (currentTime - timeSinceSuperChecked > superTresholdSec) {
-            isSuperReady = checkIfSuperReady(frame, capturedAtMs)
+            isSuperReady = checkIfSuperReady(frame, capturedAtMs, pairMs)
             timeSinceSuperChecked = currentTime
         }
 
@@ -1166,6 +1285,18 @@ class Play(
             // Guard-only deadman: releases a lapsed hold, never starts a new attack.
             startAttackPulse(brawler, issuingThread)
         }
+        // A refresh is optional work, not a prerequisite for this frame's validated input.
+        // Clone before returning to the capture owner and never charge strategy time to inference.
+        var shifted = false
+        if (refreshAfterApply && frameGeneration == combatGeneration && !closed && !issuingThread.isInterrupted &&
+            gameplayGeometry == InputCoordinates.geometryGeneration && gameplayFrameCurrent()) {
+            offerTerrain(frame, frameGeneration, capturedAtMs, expectedTerrainMs, monotonicNowMs())
+            shifted = terrainBusy
+        }
+        if (ultraLoad != null && startTerrain && backgroundTerrain) DiagnosticLog.event("gameplay.terrain_schedule",
+            "early=$early expected_ms=$expectedTerrainMs after_apply=$shifted pending=$terrainBusy reacquire=$reacquire")
+        if (ultraLoad != null) DiagnosticLog.sample("gameplay.ultra_load",
+            "pressure=$pressured pair_ms=$pairMs shared_reader=$reserveReader shift_planned=$refreshAfterApply", 1_000)
         // Calibration is observation-only. Never delay the first movement batch for template
         // search and never grant this tick an attack based on a later frame.
         if (savedAttackPoint == null) {
@@ -1173,7 +1304,14 @@ class Play(
                 !issuingThread.isInterrupted && inputAllowed() && gameplayFrameCurrent() &&
                 gameplayGeometry == InputCoordinates.geometryGeneration &&
                 SavedAttackButtonCalibration.current(calibrationLease)
-            if (!stillLearning()) return
+            synchronized(this) {
+                if (!stillLearning()) return
+                if (calibrationHandoff.defer(gameplayGeometry, movementReceipt?.pending() == true,
+                        monotonicNowMs() - capturedAtMs, MAX_EVIDENCE_FRAME_AGE_MS)) {
+                    DiagnosticLog.event("attack.calibration_yield", "pending_movement")
+                    return
+                }
+            }
             val diagnosticControlStarted = PipelineTimingTelemetry.nowMs()
             val attackPoint = try { locateAttackButton(frame) }
             catch (e: Exception) {
@@ -1677,7 +1815,12 @@ class Play(
                 // the reference->capture conversion (PlaystyleContract); do not pre-scale here or
                 // the requested direction would be converted twice.
                 settleMovement(superseding = true)
-                val adjusted = unstuckMovementIfNeeded(movement.dx to movement.dy).let { normal ->
+                // Navigator already routes around obstacles. A later blind rotation could
+                // point straight back into the gas that vetoed that direction.
+                val adjusted = if (pylaScript?.usesNavigatorGeometry == true) {
+                    fixMovementKeys.reset()
+                    movement.dx to movement.dy
+                } else unstuckMovementIfNeeded(movement.dx to movement.dy).let { normal ->
                     if (fixMovementKeys.toggled && decision.inwardEscape != null) {
                         DiagnosticLog.sample("playstyle.edge_escape", "direction=inward")
                         decision.inwardEscape
@@ -1694,12 +1837,22 @@ class Play(
                     return
                 }
                 movementReceipt = receipt
+                // Request age only: neither an Android callback nor proof of visible movement.
+                DiagnosticLog.sample("playstyle.move_request", "frame_age_ms=${monotonicNowMs() - activeGameplayFrameMs}")
                 fixMovementKeys.lastCommandSec = nowSec()
                 if (fixMovementKeys.toggled) DiagnosticLog.sample("playstyle.unstuck", "rotation=requested")
             }
         }
         // A vector is speculative until Android accepts its exact guarded stroke.
         val still = decision.movement is PlaystyleMovement.Still
+        if (pylaScript?.usesNavigatorGeometry == true) {
+            val goal = when (val key = decision.persistence.map["nav_goal"]) {
+                "escape", "fight", "cube", "crate", "pursue", "explore" -> key
+                else -> "none"
+            }
+            val heading = (decision.movement as? PlaystyleMovement.Vector)?.let { movementDirectionKey(it.dx to it.dy) }
+            DiagnosticLog.sample("playstyle.navigation", "goal=$goal heading=${heading ?: -1}")
+        }
         if (still) {
             movementReceipt = null
             if (lastMovement != (0.0 to 0.0)) lastMovementChangeTime = nowSec()
@@ -2011,6 +2164,23 @@ class Play(
         ctx["seconds_to_hold_attack_after_reaching_max"] = secondsToHoldAttackAfterReachingMax
         // Staged deep copy: committed by runPlaystyle only for a whole, valid decision.
         ctx["persistent_data"] = persistent
+        if (pylaScript?.usesNavigatorGeometry == true) {
+            val (origin, radius) = getPlayerHitCircle(playerBox)
+            val obstacles = lastTerrain.movementObstacles(data["wall"].orEmpty())
+            val scanStart = monotonicNowMs()
+            ctx["nav_terrain"] = terrainSample?.forFrame(combatGeneration, scanStart, MAX_EVIDENCE_FRAME_AGE_MS) != null
+            val loot = showdownLoot.scan(frame, origin.first, origin.second).filterValues { point ->
+                !showdownLoot.playerBadge(point, playerBox) &&
+                    data["enemy"].orEmpty().none { showdownLoot.playerBadge(point, it) } &&
+                    data["teammate"].orEmpty().none { showdownLoot.playerBadge(point, it) }
+            }
+            ShowdownNavigation.bind(ctx, persistent, activeGameplayFrameMs, combatGeneration, brawler,
+                origin, tileSizePx, frame.cols(), frame.rows(), loot) { from, to ->
+                wallsBlockSweptCircle(from, to, radius, obstacles)
+            }
+            DiagnosticLog.sample("playstyle.cues", "cube=${ctx["nav_cube"] !== PyNone} " +
+                "crate=${ctx["nav_crate"] !== PyNone} scan_ms=${monotonicNowMs() - scanStart}")
+        }
         ctx["last_movement"] = when (val previous = lastMovement) {
             is Pair<*, *> -> pairAsPy(previous)
             is String -> previous
@@ -2084,6 +2254,8 @@ class Play(
             val threshold = (kw["threshold"] ?: a.getOrNull(1))?.let { Py.toLong(it).toInt() } ?: 7000
             val area = (kw["area_from_player_checked"] ?: a.getOrNull(2))?.let { Py.toDouble(it) } ?: 1.5
             val gas = isTherePoisonGas(box, threshold, area)
+            DiagnosticLog.sample("playstyle.gas", "up=${gas["up"] ?: 0} down=${gas["down"] ?: 0} " +
+                "left=${gas["left"] ?: 0} right=${gas["right"] ?: 0}")
             val m = LinkedHashMap<Any, Any>()
             m["up"] = (gas["up"] ?: 0).toLong()
             m["down"] = (gas["down"] ?: 0).toLong()
@@ -2138,6 +2310,9 @@ class Play(
         menuLanes.close()
         terrainWorker.close()
         frame = null
+        tabletRescue?.reset()
+        recoverySession?.close()
+        recoverySession = null
         detailSession?.close()
         detailSession = null
         detectMainInfo.close()

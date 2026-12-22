@@ -36,7 +36,7 @@ data class GameEvidenceDecision(
  * every decision is a total function of its arguments.
  */
 class GameplayEvidenceGate(
-    private val maxFrameAgeMs: Long = 3_000L,
+    private val maxFrameAgeMs: Long = PLAYER_PAIR_WINDOW_MS,
     private val requiredObservations: Int = 2,
 ) {
     private var lastPlayerFrameMs: Long = 0L
@@ -94,6 +94,9 @@ class GameplayEvidenceGate(
     }
 
     companion object {
+        /** Inclusive capture-to-decision window for both player observations, not an input lease. */
+        const val PLAYER_PAIR_WINDOW_MS = 5_000L
+
         /**
          * A detection box is valid evidence only when it is finite, non-degenerate and actually
          * inside the frame it was detected in.

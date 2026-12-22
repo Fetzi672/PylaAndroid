@@ -70,6 +70,17 @@ object PlaystyleImporter {
     /** Serializes name selection + commit inside the process, so two imports cannot pick the same name. */
     private val FILE_LOCK = Any()
 
+    /** Serialize a bundled addition with imports; never rename over a user file. */
+    internal fun publishMissingStyle(staged: File, target: File) {
+        synchronized(FILE_LOCK) {
+            val dir = requireNotNull(target.parentFile)
+            require(staged.parentFile == dir && target.name.endsWith(EXTENSION))
+            if (java.nio.file.Files.isSymbolicLink(dir.toPath()) || existsIgnoringCase(dir, target.name)) return
+            // Same private directory. No hard link (blocked by Android SELinux), no replace flag.
+            java.nio.file.Files.move(staged.toPath(), target.toPath())
+        }
+    }
+
     /**
      * Imports one `.pyla` document.
      *

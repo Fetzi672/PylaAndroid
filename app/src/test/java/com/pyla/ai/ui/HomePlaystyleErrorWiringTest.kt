@@ -21,8 +21,8 @@ class HomePlaystyleErrorWiringTest {
 
     @Test fun existingPollRefreshesErrorWithoutRequiringObservedRunningTransition() {
         val source = source()
-        val loop = source.substringAfter("LaunchedEffect(Unit) {").substringBefore("delay(400)")
-        assertTrue(loop.contains("running = BotStatus.engineRunning\n            lastError = BotStatus.lastError"))
+        val loop = source.substringAfter("LaunchedEffect(lifecycle) {").substringBefore("delay(400)")
+        assertTrue(loop.contains("running = BotStatus.engineRunning\n                lastError = BotStatus.lastError"))
         assertFalse(loop.contains("if (running)"))
         assertEquals(1, Regex("lastError = BotStatus.lastError").findAll(loop).count())
     }

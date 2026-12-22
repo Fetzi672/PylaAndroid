@@ -7,6 +7,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InferenceTunerTest {
+    @Test fun slowFirstPendingMoveGetsOneCalibrationHandoff() {
+        val policy = InferenceTuner.CalibrationHandoff()
+        assertTrue(policy.defer(1L, true, 1582L, 3000L))
+        repeat(5) { assertFalse(policy.defer(1L, true, 2000L, 3000L)) }
+        assertTrue(policy.defer(2L, true, 1500L, 3000L))
+    }
+
+    @Test fun neverInterruptCalibrationOrDelayFastAndSettledMoves() {
+        val policy = InferenceTuner.CalibrationHandoff()
+        assertFalse(policy.defer(1L, false, 2000L, 3000L))
+        assertFalse(policy.defer(1L, true, 2000L, 3000L))
+        assertFalse(policy.defer(2L, true, 1499L, 3000L))
+        assertFalse(policy.defer(2L, true, 2200L, 3000L))
+        assertFalse(policy.defer(3L, true, 3001L, 3000L))
+    }
+
     @Test fun asynchronousTerrainHonorsTwoReservationsThenRuns() {
         assertFalse(InferenceTuner.startTerrain(true, true, true, 0))
         assertFalse(InferenceTuner.startTerrain(true, true, true, 1))

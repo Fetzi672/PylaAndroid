@@ -1,0 +1,111 @@
+{"name":"Showdown Navigator","description":"Solo Showdown: avoid gas, steer around walls and collect confirmed power cubes.","brawlers":["all"],"gamemodes":["solo_showdown"],"author":"PylaAndroid"}
+
+# Directional pressure, not four independent walls: the halves of the mask overlap.
+gas = is_there_poison_gas(player_data, 5000, 2.5)
+gx = gas["left"] - gas["right"]
+gy = gas["up"] - gas["down"]
+if abs(gx) < (gas["left"] + gas["right"]) * 0.2:
+    gx = 0
+if abs(gy) < (gas["up"] + gas["down"]) * 0.2:
+    gy = 0
+# Do not let small left/right variations along a horizontal gas front flip the route.
+if abs(gx) < abs(gy) * 0.55:
+    gx = 0
+elif abs(gy) < abs(gx) * 0.55:
+    gy = 0
+if gx != 0:
+    persistent_data["nav_safe_x"] = gx
+    persistent_data["nav_until_x"] = nav_now + 1200
+if gy != 0:
+    persistent_data["nav_safe_y"] = gy
+    persistent_data["nav_until_y"] = nav_now + 1200
+sx = 0
+sy = 0
+if nav_now < persistent_data.get("nav_until_x", 0):
+    sx = persistent_data["nav_safe_x"]
+if nav_now < persistent_data.get("nav_until_y", 0):
+    sy = persistent_data["nav_safe_y"]
+
+px, py = nav_pos
+safe, reach, burst = get_brawler_range(brawler)
+enemy, dist = find_closest_enemy(enemy_data, nav_pos, walls, "attack")
+threat = enemy is not None and dist <= max(reach, TILE_SIZE * 5)
+clear = enemy is not None and dist <= reach and is_enemy_hittable(nav_pos, enemy, walls, "attack")
+# The wider halo vetoes unsafe directions; it need not veto moving parallel
+# to the front for safe loot. Near gas always wins, even over confirmed loot.
+warning = sx != 0 or sy != 0
+urgent = warning
+if warning and not threat and (nav_cube is not None or nav_crate is not None):
+    near = is_there_poison_gas(player_data, 5000, 1.5)
+    urgent = near["up"] + near["down"] + near["left"] + near["right"] > 0
+
+def safe_route(point):
+    if point is None or urgent:
+        return False
+    if sx != 0 and sx * (point[0] - px) < -abs(sx) * TILE_SIZE * 0.4:
+        return False
+    if sy != 0 and sy * (point[1] - py) < -abs(sy) * TILE_SIZE * 0.4:
+        return False
+    return True
+
+cube_ok = safe_route(nav_cube) and get_distance(nav_pos, nav_cube) <= 8 * TILE_SIZE
+crate_ok = enemy is None and not cube_ok and safe_route(nav_crate)
+holding = persistent_data.get("time_since_holding_attack")
+charge = must_brawler_hold_attack(brawler, brawlers_info)
+# Never start a special or carry a charge on the strength of remembered loot.
+if holding is not None:
+    if not clear or not charge or time.time() - holding >= float(brawlers_info.get(brawler).get("hold_attack", 0)):
+        attack(touch_up=True, touch_down=False)
+        persistent_data["time_since_holding_attack"] = None
+elif enemy is not None and is_super_ready and dist <= burst and is_enemy_hittable(nav_pos, enemy, walls, "super"):
+    use_super()
+elif clear:
+    if charge:
+        attack(touch_up=False, touch_down=True)
+        persistent_data["time_since_holding_attack"] = time.time()
+    else:
+        attack()
+elif crate_ok and nav_terrain and not charge:
+    if get_distance(nav_pos, nav_crate) <= reach * 0.85 and is_enemy_hittable(nav_pos, nav_crate, walls, "attack"):
+        attack()
+
+# Route only from this capture. A fresh threat or gas can override steering inertia.
+turn_cost = 1
+if warning and not cube_ok and not crate_ok:
+    objective = "escape"
+    dx, dy = sx, sy
+    turn_cost = 0
+elif threat:
+    objective = "fight"
+    dx = enemy[0] - px
+    dy = enemy[1] - py
+    if clear and dist < safe * 0.65:
+        dx, dy = -dx, -dy
+        turn_cost = 0
+    elif clear and dist < safe * 1.1:
+        dx, dy = -dy, dx
+elif cube_ok:
+    objective = "cube"
+    dx = nav_cube[0] - px
+    dy = nav_cube[1] - py
+elif crate_ok:
+    objective = "crate"
+    dx = nav_crate[0] - px
+    dy = nav_crate[1] - py
+    if not warning and get_distance(nav_pos, nav_crate) < TILE_SIZE * 1.5:
+        dx, dy = 0, 0
+elif enemy is not None:
+    objective = "pursue"
+    dx = enemy[0] - px
+    dy = enemy[1] - py
+else:
+    objective = "explore"
+    dx = persistent_data.get("nav_dx", 0)
+    dy = persistent_data.get("nav_dy", -1)
+    if dx == 0 and dy == 0:
+        dy = -1
+    if px < width * 0.18 or px > width * 0.82 or py < height * 0.22 or py > height * 0.78:
+        dx = width * 0.5 - px
+        dy = height * 0.5 - py
+persistent_data["nav_goal"] = objective
+movement = nav_route(dx, dy, sx, sy, turn_cost)

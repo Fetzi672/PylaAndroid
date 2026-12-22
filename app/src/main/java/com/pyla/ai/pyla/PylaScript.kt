@@ -1,6 +1,7 @@
 package com.pyla.ai.pyla
 
 import android.content.Context
+import com.pyla.ai.config.NavigatorInstall
 import com.pyla.ai.engine.PylaLog as Log
 import com.pyla.ai.diagnostics.DiagnosticLog
 import com.pyla.ai.config.PylaConfig
@@ -45,6 +46,12 @@ class PylaScript(
     val meta: PlaystyleMeta,
     private val statements: List<Stmt>,
 ) {
+    // Set only by the registry for the bundled bytes. Not an input authority.
+    internal var usesNavigatorGeometry = false
+        private set
+
+    internal fun markBundledNavigator() { usesNavigatorGeometry = true }
+
     companion object {
         private const val TAG = "PylaScript"
 
@@ -217,7 +224,17 @@ object PlaystyleRegistry {
     fun bundledNames(context: Context): Set<String> =
         try {
             context.assets.list("pyla/playstyles")
-                ?.filter { it.endsWith(".pyla") }
+                ?.filter { filename ->
+                    if (filename != NavigatorInstall.FILE) filename.endsWith(".pyla")
+                    else {
+                        // A pre-existing import with the new name remains user-owned.
+                        runCatching {
+                            val file = File(playstylesDir(), filename)
+                            val bytes = context.assets.open("pyla/playstyles/$filename").use { it.readBytes() }
+                            file.isFile && file.length() == bytes.size.toLong() && file.readBytes().contentEquals(bytes)
+                        }.getOrDefault(false)
+                    }
+                }
                 ?.toSet() ?: emptySet()
         } catch (t: Throwable) {
             DiagnosticLog.failure("playstyle", "registry_list", "bundled_list_failed", t)
@@ -235,7 +252,14 @@ object PlaystyleRegistry {
             return null
         }
         return try {
-            PylaScript.loadFile(file)
+            if (filename != NavigatorInstall.FILE) PylaScript.loadFile(file) else {
+                val bytes = file.readBytes()
+                val parsed = PylaScript.parseContent(filename, bytes.toString(Charsets.UTF_8))
+                com.pyla.ai.PylaApp.ctx().assets.open("pyla/playstyles/$filename").use {
+                    if (bytes.contentEquals(it.readBytes())) parsed.markBundledNavigator()
+                }
+                parsed
+            }
         } catch (t: Throwable) {
             DiagnosticLog.failure("playstyle", "registry_load", "compile_failed", t)
             Log.w(TAG, "failed to compile playstyle", t)

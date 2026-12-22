@@ -44,9 +44,11 @@ class Detect(
     private val autoTune: Boolean = false,
     private val poseV16: Boolean = false,
     private val inheritedProvider: String? = null,
+    /** A manual profile selects XNNPACK (CPU fallback) instead of probing providers. */
+    profileThreads: Int? = null,
 ) {
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val preferredDevice: String = PylaConfig.load("cfg/general_config.toml")
+    private val preferredDevice: String = if (profileThreads != null) "cpu" else PylaConfig.load("cfg/general_config.toml")
         .getString("cpu_or_gpu", "auto").trim().lowercase()
     private val modelFile: File
     private var session: OrtSession
@@ -58,7 +60,7 @@ class Detect(
     private val padValue: Float = if (poseV16) SemanticTerrainLetterbox.PAD_VALUE else 128f / 255f
     /** Non-null only when [semanticTerrain] was declared and manifest/model IO validated. */
     private var semanticRuntime: SemanticTerrainRuntime? = null
-    private var configuredThreadCount = threads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+    private var configuredThreadCount = (profileThreads ?: threads).coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
     /** Steady-state inference time measured while tuning, or null when tuning did not run. */
     var tunedMedianMs: Long? = null
         private set

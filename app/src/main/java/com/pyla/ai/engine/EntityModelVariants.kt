@@ -26,7 +26,7 @@ object EntityModelVariants {
 
     /**
      * Same bound as [Play.MAX_EVIDENCE_FRAME_AGE_MS]: a frame whose inference alone took longer
-     * can never be admitted, so waiting for a full [TIER_SAMPLES] window would deadlock the first
+     * cannot itself authorize input, so waiting for a full [TIER_SAMPLES] window would deadlock the first
      * admission on a slow device. A single such sample downgrades immediately.
      */
     const val ADMISSION_LIMIT_MS = 3_000L
@@ -40,7 +40,9 @@ object EntityModelVariants {
     fun collectTierCost(nextWidth: Int, visibleEntity: Boolean, costMs: Long): Boolean =
         nextWidth != 448 || visibleEntity || costMs > 2 * ADMISSION_LIMIT_MS
 
-    fun liveDowngrade(samples: List<Long>, nextWidth: Int, player: Boolean): Boolean {
+    fun liveDowngrade(
+        samples: List<Long>, nextWidth: Int, player: Boolean, detailBudgetMs: Long = BUDGET_MS,
+    ): Boolean {
         if (nextWidth == 448 && !player && samples.isNotEmpty() && samples.last() > ADMISSION_LIMIT_MS &&
             samples.dropLast(1).none { it > ADMISSION_LIMIT_MS }) {
             // A single loading spike is not proof of sustained overload. Never admit the
@@ -55,7 +57,7 @@ object EntityModelVariants {
             val mid = sorted.size / 2
             return sorted[mid - 1] + sorted[mid] > ADMISSION_LIMIT_MS
         }
-        return shouldDowngrade(samples, nextWidth = nextWidth)
+        return shouldDowngrade(samples, budgetMs = if (nextWidth == 512) detailBudgetMs else BUDGET_MS, nextWidth = nextWidth)
     }
 
     fun shouldDowngrade(

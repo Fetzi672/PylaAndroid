@@ -15,8 +15,11 @@ internal class TerrainWorker<T> : Closeable {
             job.run()
         }, "PylaTerrain")
     }
-    private var pending: Future<T>? = null
+    @Volatile private var pending: Future<T>? = null
     private var closed = false
+
+    // Scheduling hint only. Do not wait on drain or transfer ownership of the result.
+    fun running(): Boolean = pending?.isDone == false
 
     @Synchronized fun offer(task: () -> T): Boolean {
         if (closed || pending != null) return false

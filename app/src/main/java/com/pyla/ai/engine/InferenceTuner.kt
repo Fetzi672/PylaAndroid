@@ -10,6 +10,18 @@ package com.pyla.ai.engine
  * while the game is running, is the only setting that holds everywhere.
  */
 object InferenceTuner {
+    /** Only the first unsaved observation can yield to a slow pending movement. Never
+     * split the two successive template observations needed to learn the attack point. */
+    internal class CalibrationHandoff {
+        private var seen: Long? = null
+
+        fun defer(geometry: Long, pending: Boolean, ageMs: Long, budgetMs: Long): Boolean {
+            if (seen == geometry) return false
+            seen = geometry
+            return pending && ageMs in (budgetMs / 2)..budgetMs
+        }
+    }
+
     // Tuning measures the full canvas in isolation. During play the smaller model
     // shares CPU with three menu readers. Avoid worker barriers on slow devices.
     // Only automatic sessions ever carry a measured tuning cost.

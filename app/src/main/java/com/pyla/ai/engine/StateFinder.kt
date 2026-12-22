@@ -256,7 +256,6 @@ object StateFinder {
         }
         if (isTemplateInRegion(screenshot, File(endResultsPath, "victory.png").absolutePath, matchResultRegion)) return "victory"
         if (isTemplateInRegion(screenshot, File(endResultsPath, "defeat.png").absolutePath, matchResultRegion)) return "defeat"
-        if (isTemplateInRegion(screenshot, File(endResultsPath, "draw.png").absolutePath, matchResultRegion)) return "draw"
         return null
     }
 
@@ -520,10 +519,10 @@ object StateFinder {
     }
 
     private fun winnerHeading(image: Mat): Boolean {
-        if (image.cols() != 1136 || image.rows() != 640 || image.channels() != 3) return false
+        val panel = image.cuePanel(topLeft = true) ?: return false
         val thumb = Mat()
         try {
-            Imgproc.resize(image, thumb, Size(320.0,180.0),0.0,0.0,Imgproc.INTER_AREA)
+            panel.resizeCue(image, thumb, 320, 180)
             val top = ByteArray(320*28*3)
             return thumb.get(0,0,top) == top.size && WinnerHeading.fromRgb(top)
         } finally { thumb.release() }
@@ -568,8 +567,10 @@ object StateFinder {
         return pairedObservation(screenshot, chaosGeneration, capturedAtMs, null)
     }
 
-    internal fun pairedObservation(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?): StateObservation {
-        val result = classifyObservation(screenshot, chaosGeneration, capturedAtMs, lanes)
+    internal fun pairedObservation(
+        screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?, ultraGameplay: Boolean = false,
+    ): StateObservation {
+        val result = classifyObservation(screenshot, chaosGeneration, capturedAtMs, lanes, ultraGameplay)
         if (chaosGeneration != null && result.state != "unknown" && !result.state.startsWith("star_drop_"))
             PhoneVisualCues.revokeChaosContinuation(chaosGeneration)
         return result
@@ -661,8 +662,8 @@ object StateFinder {
      * middle of a reward sequence: without it the bot waited there for good. A reveal has no UI
      * at all in its outer band, so no menu, shop or match frame can satisfy the test.
      */
-    private fun isRewardRevealScreen(screenshot: Mat, capturedAtMs: Long): Boolean {
-        if (hasYouGotHeading(screenshot)) { plainRevealSinceMs = 0L; blingSinceMs = 0L; return true }
+    private fun isRewardRevealScreen(screenshot: Mat, capturedAtMs: Long, hasHeading: Boolean): Boolean {
+        if (hasHeading) { plainRevealSinceMs = 0L; blingSinceMs = 0L; return true }
         if (!PhoneVisualCues.isRewardReveal(screenshot)) {
             plainRevealSinceMs = 0L
             if (!PhoneVisualCues.isBlingReveal(screenshot)) { blingSinceMs = 0L; return false }
@@ -683,31 +684,43 @@ object StateFinder {
     private const val STANDALONE_REVEAL_MS = 3_000L
 
     fun progressClose(image: Mat): org.opencv.core.Point? {
-        if (image.cols() != 1136 || image.rows() != 640 || image.channels() != 3) return null
-        val red = image.get(62, 965) ?: return null
+        val panel = image.cuePanel() ?: return null
+        if (panel.width < 640 || panel.height < 360) return null
+        // Probe the same red patch as the original reference, not the white centre of the X.
+        val red = image.get(panel.y(62.0 / 640).toInt(), panel.x(965.0 / 1136).toInt()) ?: return null
         if (red.size < 3 || red[0] < 155 || red[1] > 110 || red[2] > 110) return null
         val thumb = Mat()
         try {
-            Imgproc.resize(image, thumb, Size(640.0,360.0),0.0,0.0,Imgproc.INTER_AREA)
-            val rgb = ByteArray(640*360*3)
-            if (thumb.get(0,0,rgb) != rgb.size || !ProgressClose.matches(rgb)) return null
-            return org.opencv.core.Point(image.cols()*556.0/640, image.rows()*34.0/360)
+            panel.resizeCue(image, thumb, 640, 360)
+            val rgb = ByteArray(640 * 360 * 3)
+            if (thumb.get(0, 0, rgb) != rgb.size || !ProgressClose.matches(rgb)) return null
+            return org.opencv.core.Point(panel.x(556.0 / 640), panel.y(34.0 / 360))
         } finally { thumb.release() }
     }
 
     fun newsMargin(image: Mat): org.opencv.core.Point? {
-        if (image.cols() != 1136 || image.rows() != 640 || image.channels() != 3) return null
+        val panel = image.cuePanel() ?: return null
+        val x = panel.x(151.0 / 160)
+        val y = panel.y(63.0 / 90)
+        // The thumbnail can average away a bright pixel. Never press on a visible target.
+        val margin = image.get(y.toInt(), x.toInt()) ?: return null
+        if (margin.size != 3 || margin.any { it >= 60 }) return null
         val thumb = Mat()
         try {
-            Imgproc.resize(image, thumb, Size(160.0,90.0),0.0,0.0,Imgproc.INTER_AREA)
-            val rgb = ByteArray(160*90*3)
-            if (thumb.get(0,0,rgb) != rgb.size || !NewsCard.matches(rgb)) return null
-            return org.opencv.core.Point(image.cols()*151.0/160, image.rows()*63.0/90)
+            panel.resizeCue(image, thumb, 160, 90)
+            val rgb = ByteArray(160 * 90 * 3)
+            if (thumb.get(0, 0, rgb) != rgb.size || !NewsCard.matches(rgb)) return null
+            return org.opencv.core.Point(x, y)
         } finally { thumb.release() }
     }
 
-    private fun classifyObservation(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?): StateObservation {
-        val base = classifyScreen(screenshot, chaosGeneration, capturedAtMs, lanes)
+    private fun classifyObservation(
+        screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?, ultraGameplay: Boolean,
+    ): StateObservation {
+        // A single, capture-local pixel test. The timer and chain updates stay on the owner,
+        // after every higher-priority screen and both modal checks, even on a prefetched hit.
+        val heading = lazy { hasYouGotHeading(screenshot) }
+        val base = classifyScreen(screenshot, chaosGeneration, capturedAtMs, lanes, ultraGameplay, heading)
         val observation = if (base.state == "unknown" && newsMargin(screenshot) != null)
             StateObservation("news_card", neutralIdentity("news_card"))
         else if (base.state == "unknown" && progressClose(screenshot) != null)
@@ -716,7 +729,7 @@ object StateFinder {
         if (state != "unknown") { unknownSinceMs = 0L; blingSinceMs = 0L }
         if (state.startsWith("star_drop_") || state == "reward_continue" || state == "trophy_reward") {
             lastRewardScreenAtMs = capturedAtMs
-        } else if (state == "unknown" && isRewardRevealScreen(screenshot, capturedAtMs)) {
+        } else if (state == "unknown" && isRewardRevealScreen(screenshot, capturedAtMs, heading.value)) {
             lastRewardScreenAtMs = capturedAtMs
             unknownSinceMs = 0L
             PylaLog.p(TAG, "State: $REWARD_REVEAL")
@@ -738,15 +751,23 @@ object StateFinder {
 
     @Volatile private var unknownSinceMs = 0L
 
-    private fun classifyScreen(screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?): StateObservation {
+    private fun classifyScreen(
+        screenshot: Mat, chaosGeneration: Long?, capturedAtMs: Long, lanes: MenuLanes?,
+        ultraGameplay: Boolean, heading: Lazy<Boolean>,
+    ): StateObservation {
         val start = System.nanoTime()
         val cpu = android.os.Debug.threadCpuTimeNanos()
         // Each lazy belongs to this capture alone. Future.get publishes every worker's
         // writes before selection. No chaos/chain mutation, HUD detection or dispatch
         // in speculative readers. The checker retains serial short-circuit evaluation.
         val resultProbe by lazy(LazyThreadSafetyMode.NONE) { findGameResult(screenshot) }
+        // The last result template is independent of the higher-priority checks.
+        // Only the spare controls reader prefetches it; the owner consumes after join.
+        val drawProbe by lazy(LazyThreadSafetyMode.NONE) {
+            isTemplateInRegion(screenshot, File(endResultsPath, "draw.png").absolutePath, matchResultRegion)
+        }
         val video by lazy(LazyThreadSafetyMode.NONE) { videoScreenState(screenshot) }
-        val rewardControl by lazy(LazyThreadSafetyMode.NONE) { findRewardContinue(screenshot) != null }
+        val rewardControl by lazy { findRewardContinue(screenshot) != null }
         val drop by lazy(LazyThreadSafetyMode.NONE) {
             if (inNanoNoodles(screenshot)) "nano_noodles"
             else inStarDrop(screenshot)?.let { "star_drop_$it" } ?: when {
@@ -773,14 +794,20 @@ object StateFinder {
         val inPresentHit by lazy(LazyThreadSafetyMode.NONE) { inPresent(screenshot) }
         val inDailyWinsHit by lazy(LazyThreadSafetyMode.NONE) { inDailyWins(screenshot) }
         if (lanes != null) {
-            lanes.read({ resultProbe }, { drop ?: buff }, {
-                video != null || rewardControl || inLobbyHit || inMatchMakingHit || inBrawlerSelectionHit ||
-                    inShopHit || inOfferPopupHit || inBrawlPassHit || inStarRoadHit || inPresentHit || inDailyWinsHit
-            })
+            lanes.readScreen(ultraGameplay, {
+                // Read pixels only. Both checks can overlap the three existing scans.
+                if (!rewardControl) heading.value
+                drawProbe
+            }) { split ->
+                lanes.read({ resultProbe }, { drop ?: buff }, {
+                    video != null || (!split && rewardControl) || inLobbyHit || inMatchMakingHit || inBrawlerSelectionHit ||
+                        inShopHit || inOfferPopupHit || inBrawlPassHit || inStarRoadHit || inPresentHit || inDailyWinsHit
+                })
+            }
             com.pyla.ai.diagnostics.DiagnosticLog.sample("vision.parallel",
-                "joined_ms=${(System.nanoTime() - start) / 1_000_000L}", 1500)
+                "joined_ms=${(System.nanoTime() - start) / 1_000_000L} heading_prefetched=${heading.isInitialized()}", 1500)
         }
-        val gameResult = resultProbe
+        val gameResult = resultProbe ?: if (drawProbe) "draw" else null
         val resultsAt = System.nanoTime()
         val resultsCpu = android.os.Debug.threadCpuTimeNanos()
         // The loose 0.70 word templates can fire on the ranked result heading: "Rank: 5"

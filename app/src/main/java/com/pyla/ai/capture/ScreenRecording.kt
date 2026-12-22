@@ -21,6 +21,13 @@ internal object ScreenRecording {
     val busy get() = owner != null
     fun stop() { owner?.stop() }
 
+    fun publishOverlay(snapshot: () -> RecordingOverlay?) {
+        val gate = owner ?: return
+        if (gate.stopped) return
+        gate.overlay = try { snapshot() } catch (_: RuntimeException) { null }
+        if (gate.stopped) gate.overlay = null
+    }
+
     private fun toast(ctx: Context, text: String) {
         Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show() }
     }
@@ -116,6 +123,7 @@ internal object ScreenRecording {
             val surface = recorder.surface
             try {
                 val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val overlayPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                 val pixels = IntBuffer.wrap(initial.rgbBuffer)
                 recorder.start()
                 var frames = 0
@@ -133,10 +141,13 @@ internal object ScreenRecording {
                             bitmap.copyPixelsFromBuffer(pixels)
                             if (gate.stopped || !allowed()) break
                             val canvas = surface.lockHardwareCanvas()
-                            try { canvas.drawBitmap(bitmap, null, dest, null) }
+                            try {
+                                canvas.drawBitmap(bitmap, null, dest, null)
+                                gate.overlay?.drawOverlay(canvas, dest, overlayPaint)
+                            }
                             finally { surface.unlockCanvasAndPost(canvas) }
                             frames++
-                            if (frames == 1) toast(ctx, "Recording screen • No audio • Saved locally")
+                            if (frames == 1) toast(ctx, "Recording with Pyla overlay • No audio • Saved locally")
                             if (frames % 48 == 0 && ctx.filesDir.usableSpace < 128L * 1024 * 1024) break
                         }
                     }

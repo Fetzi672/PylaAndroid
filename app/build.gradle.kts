@@ -30,8 +30,8 @@ android {
         applicationId = "com.pyla.ai"
         minSdk = 26
         targetSdk = 34
-        versionCode = 40200
-        versionName = "4.2.0"
+        versionCode = 40300
+        versionName = "4.3.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

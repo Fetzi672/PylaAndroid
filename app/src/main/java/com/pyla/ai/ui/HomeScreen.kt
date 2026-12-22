@@ -39,6 +39,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,17 +88,20 @@ fun HomeScreen(
     var frameCount by remember { mutableStateOf(BotStatus.frameCount) }
     var lastAction by remember { mutableStateOf(BotStatus.lastAction) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            running = BotStatus.engineRunning
-            lastError = BotStatus.lastError
-            paused = BotStatus.enginePaused
-            currentState = BotStatus.currentState
-            captureSize = BotStatus.captureSize
-            frameCount = BotStatus.frameCount
-            lastAction = BotStatus.lastAction
-            accessibility = accessibilityEnabled()
-            delay(400)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                running = BotStatus.engineRunning
+                lastError = BotStatus.lastError
+                paused = BotStatus.enginePaused
+                currentState = BotStatus.currentState
+                captureSize = BotStatus.captureSize
+                frameCount = BotStatus.frameCount
+                lastAction = BotStatus.lastAction
+                accessibility = accessibilityEnabled()
+                delay(400)
+            }
         }
     }
 
@@ -273,17 +279,20 @@ private fun OverlayToggle(onOpenOverlayPermission: () -> Unit) {
     var overlayEnabled by remember { mutableStateOf(OverlayPreferences.isEnabled(context) && OverlayPreferences.canDrawOverlays(context)) }
     var permissionOk by remember { mutableStateOf(OverlayPreferences.canDrawOverlays(context)) }
     var waiting by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            val allowed = OverlayPreferences.canDrawOverlays(context)
-            permissionOk = allowed
-            if (waiting && allowed) {
-                waiting = false
-                overlayEnabled = true
-                OverlayPreferences.setEnabled(context, true)
-                OverlayService.start(context)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val allowed = OverlayPreferences.canDrawOverlays(context)
+                permissionOk = allowed
+                if (waiting && allowed) {
+                    waiting = false
+                    overlayEnabled = true
+                    OverlayPreferences.setEnabled(context, true)
+                    OverlayService.start(context)
+                }
+                delay(500)
             }
-            delay(500)
         }
     }
     val accent = if (overlayEnabled) PylaColors.Teal else PylaColors.TextLow

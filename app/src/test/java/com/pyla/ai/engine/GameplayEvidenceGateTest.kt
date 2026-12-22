@@ -14,6 +14,29 @@ import org.junit.Test
  */
 class GameplayEvidenceGateTest {
 
+    @Test fun slowPairAllowedThroughFiveSecondsButNotOneMillisecondLater() {
+        fun pair(now: Long): GameEvidenceDecision {
+            val gate = GameplayEvidenceGate()
+            val first = admit(gate, 1000, 5113)
+            assertEquals(GameEvidenceReason.AWAITING_SECOND_OBSERVATION, first.reason)
+            return admit(gate, 5150, now)
+        }
+        assertTrue(pair(6000).admitted)
+        assertEquals(GameEvidenceReason.AWAITING_SECOND_OBSERVATION, pair(6001).reason)
+        assertEquals(GameEvidenceReason.STALE_FRAME, admit(GameplayEvidenceGate(), 1000, 6001).reason)
+    }
+
+    @Test fun longerPairWindowStillRequiresDistinctUninterruptedPlayerEvidence() {
+        val gate = GameplayEvidenceGate()
+        assertFalse(admit(gate, 1000, 4500).admitted)
+        assertEquals(GameEvidenceReason.SAME_FRAME_REPEATED, admit(gate, 1000, 4600).reason)
+        assertEquals(GameEvidenceReason.STATE_MENU_REVOKED, admit(gate, 4650, 4700, false).reason)
+        assertFalse(admit(gate, 4800, 4900).admitted)
+        assertEquals(GameEvidenceReason.PLAYER_AMBIGUOUS, admit(gate, 5000, 5100, playerBoxes = 2).reason)
+        assertFalse(admit(gate, 5150, 5200).admitted)
+        assertEquals(3000L, Play.MAX_EVIDENCE_FRAME_AGE_MS) // active input lease is independent
+    }
+
     private val maxAge = 3_000L
 
     private fun admit(

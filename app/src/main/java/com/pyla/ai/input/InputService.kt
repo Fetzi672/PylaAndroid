@@ -17,6 +17,9 @@ import com.pyla.ai.engine.PylaLog
 class InputService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
+    // Timing only. Never let input overtake a pending release, STOP or foreground event.
+    private val barrierProbe = if (com.pyla.ai.BuildConfig.DEBUG && android.os.Build.VERSION.SDK_INT >= 28)
+        Handler.createAsync(Looper.getMainLooper()) else null
 
     /** One optional request authority. Once denied, retries cannot revive it. */
     private class Authority(private val guard: () -> Boolean) {
@@ -192,19 +195,27 @@ class InputService : AccessibilityService() {
     private fun queueJoystickMove(dx: Float, dy: Float, authority: Authority?) {
         val admitted = dx.isFinite() && dy.isFinite() && authority?.allows("joystickMove") != false
         val (cx, cy) = InputCoordinates.joystick()
+        // Post the real FIFO request first. If the timestamp-only async marker runs earlier,
+        // the main looper serviced async work while this regular message was still waiting.
+        // Both callbacks read/write the sample only on that same looper.
+        var probeMs = -1L
+        val postedAt = PipelineTimingTelemetry.nowMs()
         handler.post {
+            val delayMs = PipelineTimingTelemetry.nowMs() - postedAt
             joystickCh.authority = authority
             if (!admitted || authority?.allows() == false) {
                 joystickCh.requestRelease()
-                pump()
-                return@post
+            } else {
+                if (!joystickCh.wantDown || joystickCh.releasePending) { joystickCh.downX = cx; joystickCh.downY = cy }
+                joystickCh.wantDown = true
+                joystickCh.targetX = cx + dx
+                joystickCh.targetY = cy + dy
             }
-            if (!joystickCh.wantDown || joystickCh.releasePending) { joystickCh.downX = cx; joystickCh.downY = cy }
-            joystickCh.wantDown = true
-            joystickCh.targetX = cx + dx
-            joystickCh.targetY = cy + dy
             pump()
+            // Sanitization and diagnostic locking must not consume this command's input budget.
+            if (authority != null) DiagnosticLog.sample("input.joystick_queue", "delay_ms=$delayMs async_before_ms=$probeMs")
         }
+        if (authority != null) barrierProbe?.post { probeMs = PipelineTimingTelemetry.nowMs() - postedAt }
     }
 
     fun releaseJoystick() {
@@ -492,40 +503,39 @@ class InputService : AccessibilityService() {
         }
     }
 
+    // GestureDescription rounds samples to screen pixels. A subpixel transition may
+    // otherwise yield neither MOVE nor UP and Android cancels the open pointer.
+    private fun pixel(value: Float) = if (value.isFinite()) Math.round(value).toFloat() else value
+    private fun px(v: Float) = pixel(sx(v))
+    private fun py(v: Float) = pixel(sy(v))
+
     private fun samePoint(x1: Float, y1: Float, x2: Float, y2: Float): Boolean =
-        kotlin.math.abs(x1 - x2) < 0.01f && kotlin.math.abs(y1 - y2) < 0.01f
+        px(x1) == px(x2) && py(y1) == py(y2)
 
     private fun transitionPath(fromX: Float, fromY: Float, toX: Float, toY: Float): Path =
         Path().apply {
-            moveTo(sx(fromX), sy(fromY))
-            lineTo(sx(toX), sy(toY))
+            moveTo(px(fromX), py(fromY))
+            lineTo(px(toX), py(toY))
         }
 
     private fun stationaryPath(x: Float, y: Float): Path = Path().apply {
-        val px = sx(x); val py = sy(y)
-        moveTo(px, py); lineTo(px, py)
+        val x0 = px(x); val y0 = py(y)
+        moveTo(x0, y0); lineTo(x0, y0)
     }
 
-    /**
-     * Keeps a stationary pointer alive without changing its final position.
-     *
-     * Some Android builds treat a completely zero-length continuation as a completed tap. A tiny
-     * radial out-and-back path is non-degenerate, but ends at exactly the same point where it began.
-     * Therefore the next continueStroke starts at the required endpoint and the OS never cancels or
-     * re-presses the joystick. The excursion is one screen pixel along the current joystick radius,
-     * so it cannot introduce sideways direction wobble.
-     */
+    /** One pixel toward the origin on the dominant axis, then back. Starting
+     * on the integer grid keeps the excursion visible after sample rounding. */
     private fun keepAlivePath(ch: Channel): Path {
-        val px = sx(ch.curX); val py = sy(ch.curY)
-        val centerX = sx(ch.downX); val centerY = sy(ch.downY)
-        val dx = px - centerX; val dy = py - centerY
-        val magnitude = kotlin.math.hypot(dx, dy)
-        val ux = if (magnitude >= 0.5f) dx / magnitude else 1f
-        val uy = if (magnitude >= 0.5f) dy / magnitude else 0f
+        val x = px(ch.curX); val y = py(ch.curY)
+        val dx = px(ch.downX) - x; val dy = py(ch.downY) - y
         return Path().apply {
-            moveTo(px, py)
-            lineTo(px + ux * KEEP_ALIVE_PX, py + uy * KEEP_ALIVE_PX)
-            lineTo(px, py)
+            moveTo(x, y)
+            when {
+                kotlin.math.abs(dy) > kotlin.math.abs(dx) -> lineTo(x, y + kotlin.math.sign(dy))
+                dx != 0f -> lineTo(x + kotlin.math.sign(dx), y)
+                else -> lineTo(if (x >= 1f) x - 1f else x + 1f, y)
+            }
+            lineTo(x, y)
         }
     }
 
@@ -535,7 +545,6 @@ class InputService : AccessibilityService() {
         // main-thread dispatch handoffs while preserving a continuously-down pointer.
         private const val MOVE_DURATION_MS = 32L
         private const val HOLD_DURATION_MS = 96L
-        private const val KEEP_ALIVE_PX = 1f
         private const val RELEASE_DURATION_MS = 16L
         // Global bounds, unchanged: one pending per combat channel never lifts them.
         private const val MAX_STROKES_PER_GESTURE = CombatTapQueuePolicy.MAX_STROKES_PER_GESTURE

@@ -159,9 +159,9 @@ class WindowController(
         }
         // Do not dedupe: even an unchanged direction must carry the current guard to the queue.
         lastJoystickX = sx; lastJoystickY = sy; areWeMoving = true
-        DiagnosticLog.sample("window.joystick.requested", "x=$sx y=$sy guarded=true")
-        PipelineTimingTelemetry.movementRequest()
         input.joystickMoveGuarded(sx, sy, guard)
+        PipelineTimingTelemetry.movementRequest()
+        DiagnosticLog.sample("window.joystick.requested", "x=$sx y=$sy guarded=true")
         return true // submitted to adapter; not an Android acknowledgement
     }
 

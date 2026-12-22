@@ -257,6 +257,7 @@ class BotEngine(
     private var cooldownStartMs = 0L
     private val cooldownDurationMs = 3 * 60 * 1000L
     private var startTimeMs = 0L
+    private lateinit var performanceMonitor: PerformanceMonitor
     private var effectiveMaxIps: Int = DeviceProfile.autoMaxIps
     private var thermalMaxIps: Int = effectiveMaxIps
     private var lastThermalCheckMs = 0L
@@ -374,6 +375,10 @@ class BotEngine(
         timeManagement = TimeManagement()
         lobbyAutomator = LobbyAutomation(windowController, selectionAllowed = { instance === this && !stopRequested.get() && !paused.get() })
 
+        val performanceProfile = PerformanceProfileStore.load(appContext)
+        performanceMonitor = PerformanceMonitor(performanceProfile)
+        DiagnosticLog.event("performance.selection", "profile=$performanceProfile " +
+            "detail_budget_ms=${performanceProfile.detailBudgetMs}")
         val generalConfig = PylaConfig.load("cfg/general_config.toml")
         effectiveMaxIps = generalConfig.getString("max_ips", "auto").trim().toIntOrNull()
             ?.takeIf { it > 0 }
@@ -415,6 +420,7 @@ class BotEngine(
             tileDetectorModelPath = "models/tileDetector.onnx",
             closeTileDetectorModelPath = "models/closeTileDetector.onnx",
             pylaScript = pylaScript,
+            performanceProfile = performanceProfile,
             idleSurface = lobbyAutomator::idleSurface,
             inputAllowed = { gameplayInputAllowed() },
         )
@@ -963,6 +969,7 @@ class BotEngine(
             val now = SystemClock.elapsedRealtime()
             if (admitted == "lobby" && live() && latestState == "lobby" &&
                 latestObservationAtMs >= ticket.secondAtMs && gate.allows(ticket, now, frame.width, frame.height)) {
+                play.onConfirmedLobby()
                 playDeadlineMs = ticket.firstAtMs + LobbyAutoStartGate.MAX_AGE_MS
                 return true
             }
@@ -1240,6 +1247,7 @@ class BotEngine(
         if (nowMs - lastThermalCheckMs >= 2_000L) {
             lastThermalCheckMs = nowMs
             thermalMaxIps = DeviceProfile.thermallySafeIps(effectiveMaxIps, powerManager)
+            performanceMonitor.sample(nowMs, powerManager, thermalMaxIps)
             if (thermalMaxIps != lastThermalLoggedLimit) {
                 if (lastThermalLoggedLimit >= 0 && thermalMaxIps < effectiveMaxIps) {
                     PylaLog.w(TAG, "Performance limited to $thermalMaxIps IPS due to heat or power saver")

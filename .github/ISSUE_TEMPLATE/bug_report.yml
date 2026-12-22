@@ -13,8 +13,8 @@ body:
     id: pyla_version
     attributes:
       label: PylaAndroid version
-      description: The app version or build you are running (for example 4.2.0).
-      placeholder: e.g. 4.2.0
+      description: The app version or build you are running (for example 4.3.0).
+      placeholder: e.g. 4.3.0
     validations:
       required: true
 

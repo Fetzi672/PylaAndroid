@@ -192,10 +192,7 @@ class CaptureService : Service() {
 
     private fun captureSizeFor(rw: Int, rh: Int): Pair<Int, Int> {
         val maxHeight = DeviceProfile.maxCaptureHeight.coerceAtMost(MAX_CAPTURE_HEIGHT)
-        if (rh <= maxHeight) return rw to rh
-        val scale = maxHeight.toDouble() / rh
-        val w = (((rw * scale).toInt()) / 2) * 2
-        return w.coerceAtLeast(2) to maxHeight
+        return UiLayout.captureSize(rw, rh, maxHeight)
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {

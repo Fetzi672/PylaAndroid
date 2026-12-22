@@ -17,7 +17,7 @@ class HomeStatusRefreshWiringTest {
     ).first { it.isFile }.readText()
 
     private fun pollLoop(source: String) =
-        source.substringAfter("LaunchedEffect(Unit) {").substringBefore("delay(400)")
+        source.substringAfter("LaunchedEffect(lifecycle) {").substringBefore("delay(400)")
 
     @Test fun displayedStatusFieldsAreObservableSnapshotState() {
         val source = source()
